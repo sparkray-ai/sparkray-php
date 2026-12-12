@@ -106,7 +106,7 @@ foreach (['CurlTransport' => new CurlTransport(), 'StreamTransport' => new Strea
 
     // The asset library uses two methods nothing else here does, PATCH and DELETE, and the only
     // header the client generates by itself. All three must survive a real socket on both transports.
-    $echo = $client->assets->create(source: 'url', url: 'https://example.com/still.png', name: $prompt);
+    $echo = $client->assets->create(source: 'upload', fileId: 'fil_live', name: $prompt);
     check("$name: an asset save is a POST to /assets", $echo['method'] === 'POST' && str_ends_with($echo['path'], '/api/v1/assets'));
     check("$name: the generated Idempotency-Key arrives",
         str_starts_with($echo['headers']['idempotency-key'] ?? '', 'sparkray-'), json_encode($echo['headers']));
@@ -117,10 +117,11 @@ foreach (['CurlTransport' => new CurlTransport(), 'StreamTransport' => new Strea
         json_encode($echo));
     $echo = $client->assets->delete('ast_live');
     check("$name: DELETE arrives with no body", $echo['method'] === 'DELETE' && $echo['body'] === '', json_encode($echo));
-    $echo = $client->assets->list(q: 'hero shot', favorite: false, source: ['task_output', 'upload']);
+    $echo = $client->assets->list(q: 'hero shot', favorite: false, source: 'upload', model: ['m/a', 'm/b']);
     parse_str((string) parse_url($echo['path'], PHP_URL_QUERY), $received);
     check("$name: the listing filters arrive decoded as sent",
-        $received === ['source' => 'task_output,upload', 'q' => 'hero shot', 'favorite' => 'false'], $echo['path']);
+        $received === ['source' => 'upload', 'q' => 'hero shot', 'favorite' => 'false', 'model' => 'm/b'], $echo['path']);
+    check("$name: a repeatable filter arrives repeated", substr_count($echo['path'], 'model=') === 2, $echo['path']);
 
     // Retry: a 503 with Retry-After.
     $t0 = microtime(true);

@@ -832,23 +832,20 @@ check('idempotencyKey still honours an explicit prefix',
 /* -- 15. Business-code guidance matches the contract ------------------ */
 echo "business-code guidance\n";
 $advice = static fn (int $code): string => (new SparkRayError('m', status: 409, businessCode: $code))->guidance();
-// Contract (ErrorEnvelope.code): 50302 must be resent under a NEW Idempotency-Key; the original key
-// only replays the failure already on record.
-check('50302 tells you to send a new idempotency key',
-    stripos($advice(50302), 'new Idempotency-Key') !== false, $advice(50302));
-check('50302 no longer claims the identical request is safe',
-    stripos($advice(50302), 'identical request is safe') === false, $advice(50302));
 // In the contract 409 and 40901 are different things, and the advice for them is opposite.
 check('409 and 40901 do not share one piece of advice', $advice(409) !== $advice(40901));
-check('409 is the idempotency conflict', stripos($advice(409), 'idempotency conflict') !== false, $advice(409));
-check('40901 is the price/quote conflict', stripos($advice(40901), 'price changed') !== false, $advice(40901));
-check('40901 says to keep the original key, not to take a new one',
-    stripos($advice(40901), 'keeping the original Idempotency-Key') !== false, $advice(40901));
-// Contract: 40310 is an unverified email address. It is a 403 like a key-scope or IP refusal, and
-// the fix is nothing like theirs - no key or network change helps, verifying the address does.
-check('40310 points at email verification', stripos($advice(40310), 'verif') !== false
-    && stripos($advice(40310), 'email') !== false, $advice(40310));
-check('40310 is not given the generic advice', $advice(40310) !== $advice(40399));
+check('409 explains the idempotency conflict', stripos($advice(409), 'idempotency key') !== false, $advice(409));
+check('40901 is the price change', stripos($advice(40901), 'price changed') !== false, $advice(40901));
+check('40901 never suggests resubmitting at a higher price automatically',
+    stripos($advice(40901), 'never resubmit') !== false, $advice(40901));
+check('40901 no longer mentions a quote ID', stripos($advice(40901), 'quoteId') === false, $advice(40901));
+check('42901 says to wait for a running task', stripos($advice(42901), 'running task') !== false, $advice(42901));
+check('a 403 never suggests topping up',
+    stripos((new SparkRayError('m', status: 403))->guidance(), 'does not help') !== false);
+foreach ([40003, 40303, 40310, 50301, 50302] as $goneCode) {
+    check("$goneCode is not a code of the contract any more and gets no special advice",
+        $advice($goneCode) === $advice(40399), $advice($goneCode));
+}
 
 /* -- 16. A poll's timeout is clamped to the remaining budget ---------- */
 echo "polling timeout semantics\n";
