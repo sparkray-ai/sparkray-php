@@ -10,9 +10,8 @@
 
 ---
 
-One endpoint in front of 142 model families across 214 callable endpoints, billed in USD per request
-rather than in credits. Media generation is asynchronous and quotable before you spend; text models
-speak the OpenAI, Anthropic and Gemini wire formats.
+Direct USD pay-as-you-go: every request is metered and billed in US dollars. Media generation is
+asynchronous and can be quoted for free before you spend.
 
 ```bash
 composer require sparkray/sparkray-php

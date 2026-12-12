@@ -145,10 +145,13 @@ enum TaskErrorCode: string
 /* -- Upload media types ---------------------------------------------------- */
 
 /**
- * Media types the upload ticket endpoint accepts.
+ * Media types this client can name and infer from a file extension.
  *
- * openapi.yaml `UploadURLRequest.contentType`. Anything else is rejected before
- * a ticket is issued, so the enum is the whole list.
+ * openapi.yaml `UploadURLRequest.contentType` carries no enum: the server takes
+ * the type as given, and whether a model accepts the file is decided when the
+ * task input is validated. So this list is a convenience, not a whitelist —
+ * {@see SparkRayClient::createUploadUrl()} also accepts any other media type
+ * as a plain string.
  *
  * Documents (PDF, Office, iWork, plain text and Markdown) are reference files
  * for the models whose schema asks for one. The server checks only that the
@@ -285,12 +288,12 @@ enum UploadContentType: string
  * Where a saved asset came from, and the `source` of a save.
  *
  * openapi.yaml `AssetCreateRequest.source`; the same values filter a listing.
+ * `scripts/check_contract.php` keeps this list equal to the contract's.
  */
 enum AssetSource: string
 {
     case TaskOutput = 'task_output';
     case Upload = 'upload';
-    case Url = 'url';
 }
 
 /**
@@ -312,57 +315,50 @@ enum AssetSort: string
 }
 
 /**
- * Machine-readable reasons the asset library attaches to a failed response as
+ * Machine-readable causes a job-surface error envelope carries as
  * `data.reason`.
  *
- * openapi.yaml `ErrorEnvelope.data.reason`. The set is open: the server may add
- * reasons later, so {@see SparkRayError::$reason} carries any string it sends,
- * unchanged, and an unknown one is best handled like an absent reason. Read a
- * known one with {@see SparkRayError::assetErrorReason()}, which returns null
- * for anything outside this list.
+ * openapi.yaml `ErrorEnvelope.data.reason`. Despite the historical name, the
+ * set covers every job-surface endpoint, not only the asset library. The
+ * server may add values later, so {@see SparkRayError::$reason} carries any
+ * string it sends, unchanged, and an unknown one is best handled like an
+ * absent reason. Read a known one with {@see SparkRayError::assetErrorReason()},
+ * which returns null for anything outside this list.
+ * `scripts/check_contract.php` keeps this list equal to the contract's.
  */
 enum AssetErrorReason: string
 {
-    /** 400: the library opens after the owner's first top-up. */
-    case LibraryLocked = 'asset_library_locked';
-    /** 400: the allowance's storage or item count is used up. */
-    case LibraryFull = 'asset_library_full';
-    /** 400: the file is above the plan's per-file limit. */
-    case FileTooLarge = 'asset_file_too_large';
-    /** 429: today's (UTC) allowance of new assets is used up; see Retry-After. */
-    case DailyLimit = 'asset_daily_limit';
-    /** 503: storage is temporarily full across the platform. */
-    case StorageFull = 'asset_storage_full';
-    /** 403: the key's team role does not allow this change. */
-    case PermissionDenied = 'asset_permission_denied';
-    /** 403: this key or workspace cannot reach that library. */
-    case WorkspaceForbidden = 'asset_workspace_forbidden';
-    /**
-     * 409: the library already has a character with that name, ignoring case.
-     * Characters are named in the console, so the read-only API does not return
-     * it today.
-     */
-    case EntityNameTaken = 'asset_entity_name_taken';
+    /** 400 on quote, 410 on download or assets: a referenced upload, asset or output is not available. */
+    case AssetUnavailable = 'ASSET_UNAVAILABLE';
+    /** 409: the request does not match a saved operation. */
+    case Conflict = 'CONFLICT';
+    /** 400: a time range, filter or cursor was not accepted. */
+    case InvalidFilter = 'INVALID_FILTER';
+    /** 409: the asset library is full. */
+    case LibraryFull = 'LIBRARY_FULL';
+    /** 400: a retry's `expectedCost` is not a positive decimal. */
+    case QuoteRequired = 'QUOTE_REQUIRED';
+    /** 409: the task belongs to a batch; retry the batch line instead. */
+    case RetryInBatch = 'RETRY_IN_BATCH';
+    /** 409: the source task cannot be retried. */
+    case RetryUnavailable = 'RETRY_UNAVAILABLE';
 
     /** What to do about it. */
     public function guidance(): string
     {
         return match ($this) {
-            self::LibraryLocked => 'The asset library opens after the account owner\'s first top-up. Top up, then '
-                . 'save again; $client->assets->usage() lists the plans.',
-            self::LibraryFull => 'The library\'s plan is full: its storage or item count is used up. Delete assets '
-                . 'that are no longer needed, or reach the next plan; $client->assets->usage() shows both.',
-            self::FileTooLarge => 'The file is above the plan\'s per-file limit. Save a smaller file, or reach a plan '
-                . 'with a higher limit; $client->assets->usage() shows the limits.',
-            self::DailyLimit => 'Today\'s allowance of new assets is used up. It resets at 00:00 UTC; wait for '
-                . 'Retry-After before saving again.',
-            self::StorageFull => 'Storage is temporarily full across the platform. Back off and try again later.',
-            self::PermissionDenied => 'The team role of the member who created this key does not allow this change. '
-                . 'Use a key created by an owner or admin, or by the member who saved the asset.',
-            self::WorkspaceForbidden => 'This key cannot reach that library, for example because the member who '
-                . 'created it left the team. Create a new key in that workspace.',
-            self::EntityNameTaken => 'The library already has a character with that name, ignoring case. Choose '
-                . 'another name.',
+            self::AssetUnavailable => 'A referenced upload, saved asset or task output is not available any more. '
+                . 'Upload the file again, or pick another asset or output.',
+            self::Conflict => 'The request does not match the operation saved under this idempotency key. Resend '
+                . 'the original request unchanged, or send the changed one under a new key.',
+            self::InvalidFilter => 'A time range, filter or cursor was not accepted. Fix the filter, and restart '
+                . 'paging without a cursor.',
+            self::LibraryFull => 'The asset library is full. Delete assets that are no longer needed, then save again.',
+            self::QuoteRequired => 'expectedCost must be a positive decimal USD string. Quote again and send the '
+                . 'quoted amount.',
+            self::RetryInBatch => 'This task belongs to a batch. Retry the batch line instead of the task.',
+            self::RetryUnavailable => 'This task cannot be retried: it is still being verified, its content was '
+                . 'purged, or it was never accepted. Create a new task instead.',
         };
     }
 }
@@ -853,6 +849,9 @@ final class SparkRayClient
      */
     public const MAX_REQUEST_BYTES = 2097152;
 
+    /** Longest `Idempotency-Key` the API accepts. */
+    public const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
+
     /**
      * The Composer package this client ships as.
      *
@@ -887,7 +886,7 @@ final class SparkRayClient
      *
      * Save files once and reference them as `sparkray://a/<id>` in any media field
      * of model inputs sent with keys of the same workspace, until they are
-     * deleted. Its characters are at `$client->assets->characters`.
+     * deleted.
      */
     public readonly SparkRayAssets $assets;
 
@@ -1585,16 +1584,22 @@ final class SparkRayClient
      *
      * @return array<string,mixed>
      */
-    public function createUploadUrl(UploadContentType $contentType, int $bytes): array
+    public function createUploadUrl(UploadContentType|string $contentType, int $bytes): array
     {
         if ($bytes < 1) {
             throw new \InvalidArgumentException('bytes must be at least 1');
         }
-        if ($bytes > $contentType->maxBytes()) {
+        // A plain string is sent as given (the contract does not restrict the type); a known one
+        // still gets the local size sanity check below.
+        $typeValue = $contentType instanceof UploadContentType
+            ? $contentType->value
+            : $this->requireIdentifier($contentType, 'contentType');
+        $known = $contentType instanceof UploadContentType ? $contentType : UploadContentType::tryFrom($typeValue);
+        if ($known !== null && $bytes > $known->maxBytes()) {
             throw new SparkRayUploadError(sprintf(
                 '%s uploads are limited to %d bytes; this file is %d',
-                $contentType->value,
-                $contentType->maxBytes(),
+                $known->value,
+                $known->maxBytes(),
                 $bytes,
             ), status: 413);
         }
@@ -1602,7 +1607,7 @@ final class SparkRayClient
         return $this->requireArray($this->request(
             'POST',
             '/common/upload-url',
-            body: ['contentType' => $contentType->value, 'bytes' => $bytes],
+            body: ['contentType' => $typeValue, 'bytes' => $bytes],
         ));
     }
 
@@ -1642,7 +1647,7 @@ final class SparkRayClient
      *
      * @return array<string,mixed> The committed file; `['uri']` goes into model input.
      */
-    public function uploadFile(string $path, ?UploadContentType $contentType = null): array
+    public function uploadFile(string $path, UploadContentType|string|null $contentType = null): array
     {
         $resolved = $contentType ?? UploadContentType::forPath($path);
         $size = is_file($path) ? filesize($path) : false;
@@ -1670,7 +1675,7 @@ final class SparkRayClient
      *
      * @return array<string,mixed>
      */
-    public function uploadBytes(string $data, UploadContentType $contentType): array
+    public function uploadBytes(string $data, UploadContentType|string $contentType): array
     {
         $length = strlen($data);
         $ticket = $this->createUploadUrl($contentType, $length);
@@ -2370,8 +2375,7 @@ final class SparkRayClient
 /* -- Asset library --------------------------------------------------------- */
 
 /**
- * Argument checks and pagination shared by {@see SparkRayAssets} and
- * {@see SparkRayAssetCharacters}.
+ * Argument checks and pagination for {@see SparkRayAssets}.
  *
  * Every check runs before a request is sent: an empty id would otherwise
  * address the collection (`/assets/` lists instead of reading one asset), and
@@ -2433,25 +2437,49 @@ trait AssetArguments
         return $value;
     }
 
-    /** Only non-positive values are refused here: the upper bound belongs to the server. */
-    private static function optionalLimit(?int $limit): ?string
+    /**
+     * A repeatable filter: null, one non-blank string, or a list of them. An
+     * empty list filters nothing, so it is the same as leaving the filter off.
+     *
+     * @param string|list<string>|null $value
+     *
+     * @return list<string>|null
+     */
+    private static function optionalMany(string|array|null $value, string $label): ?array
     {
-        if ($limit === null) {
+        if ($value === null) {
             return null;
         }
-        if ($limit < 1) {
-            throw new \InvalidArgumentException('limit must be a positive integer');
+        $values = [];
+        foreach (is_array($value) ? $value : [$value] as $item) {
+            if (!is_string($item)) {
+                throw new \InvalidArgumentException($label . ' must be a string or a list of strings');
+            }
+            $values[] = (string) self::optionalText($item, $label);
         }
 
-        return (string) $limit;
+        return $values === [] ? null : $values;
     }
 
-    /** @param array<string,string|null> $values */
+    /**
+     * A list value is sent as a repeated parameter (`model=a&model=b`), not in
+     * PHP's `model[0]=` form, which the API does not read.
+     *
+     * @param array<string,string|list<string>|null> $values
+     */
     private static function withQuery(string $path, array $values): string
     {
-        $present = array_filter($values, static fn (?string $value): bool => $value !== null);
+        $parts = [];
+        foreach ($values as $name => $value) {
+            if ($value === null) {
+                continue;
+            }
+            foreach (is_array($value) ? $value : [$value] as $item) {
+                $parts[] = rawurlencode((string) $name) . '=' . rawurlencode((string) $item);
+            }
+        }
 
-        return $present === [] ? $path : $path . '?' . http_build_query($present);
+        return $parts === [] ? $path : $path . '?' . implode('&', $parts);
     }
 
     /**
@@ -2490,96 +2518,13 @@ trait AssetArguments
 }
 
 /**
- * The characters of the library the key reaches, read-only.
- *
- * A character is a named, ordered set of images arranged in the console. It
- * references assets instead of copying them, so each image carries its own
- * `sparkray://a/<id>` `uri`. To use a character in a generation request, put the
- * `uri` of its images, in order, into the model's reference image field.
- *
- * Personas became characters in the personal library on 2026-10-12. Existing
- * `sparkray://p/<id>` references keep resolving to the same images; new code
- * should use the `sparkray://a/` references listed here.
- *
- * Reach it as `$client->assets->characters`; it is not meant to be
- * constructed directly.
- */
-final class SparkRayAssetCharacters
-{
-    use AssetArguments;
-
-    /** @internal */
-    public function __construct(\Closure $send)
-    {
-        $this->send = $send;
-    }
-
-    /**
-     * One page of characters, newest first: `items` and, unless this is the
-     * last page, `nextCursor`.
-     *
-     * `GET /api/v1/assets/entities`. Each character has `id`, `name`, `note`,
-     * `cover`, `assets` (its images in order) and `count`.
-     *
-     * @param string|null $assetId Keep only the characters that contain this
-     *                             asset (`ast_...` or `sparkray://a/ast_...`).
-     * @param string|null $cursor  The previous page's `nextCursor`, unchanged.
-     * @param int|null    $limit   Page size; the server defaults to 50.
-     *
-     * @return array<string,mixed>
-     */
-    public function list(?string $assetId = null, ?string $cursor = null, ?int $limit = null): array
-    {
-        return ($this->send)('GET', self::withQuery('/assets/entities', $this->listQuery($assetId, $cursor, $limit)));
-    }
-
-    /**
-     * Every character, page by page. `$limit` sets the page size, not the total.
-     *
-     * The arguments are checked when this is called, not when iteration
-     * starts, so a bad value fails where it was written.
-     *
-     * @return \Generator<int, array<string,mixed>>
-     */
-    public function iterAll(?string $assetId = null, ?string $cursor = null, ?int $limit = null): \Generator
-    {
-        return $this->pages('/assets/entities', $this->listQuery($assetId, $cursor, $limit), 'character listing');
-    }
-
-    /**
-     * One character with its images in order, each with a fresh private
-     * `previewUrl`.
-     *
-     * `GET /api/v1/assets/entities/{entityId}`. An unknown character, and one
-     * outside the key's library, are both answered with 404.
-     *
-     * @return array<string,mixed>
-     */
-    public function get(string $characterId): array
-    {
-        return ($this->send)('GET', '/assets/entities/' . rawurlencode(self::identifier($characterId, 'characterId')));
-    }
-
-    /** @return array<string,string|null> */
-    private function listQuery(?string $assetId, ?string $cursor, ?int $limit): array
-    {
-        return [
-            'assetId' => $assetId === null ? null : self::bareAssetId($assetId),
-            'cursor' => self::optionalText($cursor, 'cursor'),
-            'limit' => self::optionalLimit($limit),
-        ];
-    }
-}
-
-/**
  * The asset library the key reaches.
  *
  * That is the personal library for a personal key, and the team's shared
  * library for a team key. Files are kept until they are deleted, each with a
  * stable `sparkray://a/<id>` reference that works in any media field of model
- * inputs sent with keys of the same workspace. With a team key, the current
- * role of the member who created it decides what may change (see
- * `usage()['scope']`).
+ * inputs sent with keys of the same workspace. Reading needs the key's
+ * `read_assets` permission and changing needs `manage_assets`.
  *
  * Reach it as `$client->assets`; it is not meant to be constructed directly.
  * Responses never contain a public or permanent link: `previewUrl` is a
@@ -2590,9 +2535,6 @@ final class SparkRayAssetCharacters
  * reference. Invalid arguments throw \InvalidArgumentException before any
  * request is sent; a refusal from the server throws {@see SparkRayError} with
  * its `$reason` (see {@see AssetErrorReason}).
- *
- * Listing and reading share a limit of 60 requests per minute per account,
- * and saving one of 30 per minute.
  */
 final class SparkRayAssets
 {
@@ -2607,14 +2549,10 @@ final class SparkRayAssets
      */
     public const NAME_MAX_CHARS = 80;
 
-    /** Read-only access to the library's characters. */
-    public readonly SparkRayAssetCharacters $characters;
-
     /** @internal */
     public function __construct(private readonly SparkRayClient $client, \Closure $send)
     {
         $this->send = $send;
-        $this->characters = new SparkRayAssetCharacters($send);
     }
 
     /**
@@ -2622,25 +2560,16 @@ final class SparkRayAssets
      *
      * `POST /api/v1/assets`. Exactly one source per call:
      *
-     *  - `source: 'task_output'` with `taskId` and either the output `key` or
-     *    its zero-based `index` (the order of `output.assets` in the task
-     *    record). The task must be one of your own successful tasks; with a
-     *    team key, one of the team's.
+     *  - `source: 'task_output'` with `taskId` (a task created by this key) and,
+     *    when the task has more than one output, the output `key`.
      *  - `source: 'upload'` with `fileId`, a committed upload (`fil_...` or
      *    `sparkray://f/fil_...`).
-     *  - `source: 'url'` with `url`, a public http or https address on port 80
-     *    or 443 without credentials. The server downloads it once and reads the
-     *    type from the file itself.
      *
-     * `name` is optional; the server defaults to "Saved asset". Saving the same
-     * source again returns the asset you already have and uses no extra space.
-     *
-     * The server requires an `Idempotency-Key` on every save. One is generated
-     * when `$idempotencyKey` is null, which also makes the automatic retry of
-     * this call safe: every attempt carries the same key. Pass your own to
-     * replay the same save safely after an uncertain response, for example
-     * across a process restart; the server binds the key to the exact request
-     * for 24 hours.
+     * `name` is optional. An `Idempotency-Key` goes out on every save: one is
+     * generated when `$idempotencyKey` is null, and every automatic retry of
+     * this call reuses it, so a retry cannot save twice. Pass your own to replay
+     * the same save safely after an uncertain response, for example across a
+     * process restart.
      *
      * @return array<string,mixed>
      */
@@ -2648,9 +2577,7 @@ final class SparkRayAssets
         AssetSource|string $source,
         ?string $taskId = null,
         ?string $key = null,
-        ?int $index = null,
         ?string $fileId = null,
-        ?string $url = null,
         ?string $name = null,
         ?string $idempotencyKey = null,
     ): array {
@@ -2665,11 +2592,10 @@ final class SparkRayAssets
 
         // A save has exactly one source, so a field that belongs to another one is a caller
         // mistake rather than something to drop quietly.
-        $given = ['taskId' => $taskId, 'key' => $key, 'index' => $index, 'fileId' => $fileId, 'url' => $url];
+        $given = ['taskId' => $taskId, 'key' => $key, 'fileId' => $fileId];
         $allowed = match ($resolved) {
-            AssetSource::TaskOutput => ['taskId', 'key', 'index'],
+            AssetSource::TaskOutput => ['taskId', 'key'],
             AssetSource::Upload => ['fileId'],
-            AssetSource::Url => ['url'],
         };
         $foreign = array_keys(array_filter(
             $given,
@@ -2685,32 +2611,17 @@ final class SparkRayAssets
         }
 
         $body = ['source' => $resolved->value];
-        switch ($resolved) {
-            case AssetSource::TaskOutput:
-                $body['taskId'] = self::identifier($taskId ?? '', 'taskId');
-                if ($key !== null) {
-                    // Not trimmed: an output key is the server's to judge, whitespace included.
-                    if (trim($key) === '') {
-                        throw new \InvalidArgumentException('key must not be blank');
-                    }
-                    $body['key'] = $key;
+        if ($resolved === AssetSource::TaskOutput) {
+            $body['taskId'] = self::identifier($taskId ?? '', 'taskId');
+            if ($key !== null) {
+                // Not trimmed: an output key is the server's to judge, whitespace included.
+                if (trim($key) === '') {
+                    throw new \InvalidArgumentException('key must not be blank');
                 }
-                if ($index !== null) {
-                    if ($index < 0) {
-                        throw new \InvalidArgumentException('index must be a non-negative integer');
-                    }
-                    $body['index'] = $index;
-                }
-                break;
-            case AssetSource::Upload:
-                $body['fileId'] = self::identifier($fileId ?? '', 'fileId');
-                break;
-            case AssetSource::Url:
-                if ($url === null || trim($url) === '') {
-                    throw new \InvalidArgumentException('url is required');
-                }
-                $body['url'] = $url;
-                break;
+                $body['key'] = $key;
+            }
+        } else {
+            $body['fileId'] = self::identifier($fileId ?? '', 'fileId');
         }
         if ($name !== null) {
             $body['name'] = $name;
@@ -2719,10 +2630,12 @@ final class SparkRayAssets
         if ($idempotencyKey === null) {
             $headerKey = SparkRayClient::idempotencyKey();
         } else {
-            // Contract: 1 to 128 characters, bound to the request for 24 hours.
             $headerKey = self::identifier($idempotencyKey, 'idempotencyKey');
-            if (strlen($headerKey) > 128) {
-                throw new \InvalidArgumentException('idempotencyKey must be at most 128 characters');
+            if (strlen($headerKey) > SparkRayClient::MAX_IDEMPOTENCY_KEY_LENGTH) {
+                throw new \InvalidArgumentException(sprintf(
+                    'idempotencyKey must be at most %d characters',
+                    SparkRayClient::MAX_IDEMPOTENCY_KEY_LENGTH,
+                ));
             }
         }
 
@@ -2730,89 +2643,70 @@ final class SparkRayAssets
     }
 
     /**
-     * One page of ready assets: `items` and, unless this is the last page,
-     * `nextCursor`.
+     * The saved assets that match, in one response: `items`, `usage`, `limits`
+     * and `nextCursor` (always null today).
      *
-     * `GET /api/v1/assets`. Use {@see self::iterAll()} to walk every page.
+     * `GET /api/v1/assets`. Each item carries a stable `uri` and a short-lived
+     * signed `url`; persist the `uri`, never the `url`.
      *
-     * @param string|null                                  $kind         `image`, `video` or `audio`.
-     * @param AssetSource|string|list<AssetSource|string>|null $source   One source or several (sent
-     *                                                                   comma-separated). An empty list
-     *                                                                   filters nothing.
-     * @param string|null                                  $q            Case-insensitive substring of the name.
-     * @param bool|null                                    $favorite     True lists only favorites, false only
-     *                                                                   the assets that are not favorites;
-     *                                                                   null leaves the filter off.
-     * @param string|null                                  $collectionId Only the assets in this folder (a
-     *                                                                   collection of the same library).
-     *                                                                   Folders are created in the console;
-     *                                                                   an id outside the key's library is
-     *                                                                   answered with 404.
-     * @param string|null                                  $entityId     Only the images of this character
-     *                                                                   (see `characters`); an unknown id
-     *                                                                   gives an empty page.
-     * @param AssetSort|string|null                        $sort         `recent` (the default, newest first),
-     *                                                                   `oldest`, `name` or `size`.
-     * @param string|null                                  $cursor       The previous page's `nextCursor`,
-     *                                                                   unchanged and with the same filters
-     *                                                                   and sort; never build one. A cursor
-     *                                                                   sent with a different sort is
-     *                                                                   rejected with 400.
-     * @param int|null                                     $limit        Page size; the server defaults to 100.
+     * @param string|null               $kind     `image`, `video` or `audio`.
+     * @param AssetSource|string|null   $source   `task_output` or `upload`.
+     * @param string|null               $q        Case-insensitive substring of the name, model or tags.
+     * @param bool|null                 $favorite True lists only favorites, false only the assets
+     *                                            that are not favorites; null leaves the filter off.
+     * @param string|list<string>|null  $model    One model ID or several (sent as repeated parameters).
+     * @param string|list<string>|null  $tag      One tag or several; every tag must match.
+     * @param AssetSort|string|null     $sort     `recent` (the default, newest first), `oldest`,
+     *                                            `name` or `size`.
      *
      * @return array<string,mixed>
      */
     public function list(
         ?string $kind = null,
-        AssetSource|string|array|null $source = null,
+        AssetSource|string|null $source = null,
         ?string $q = null,
         ?bool $favorite = null,
-        ?string $collectionId = null,
-        ?string $entityId = null,
+        string|array|null $model = null,
+        string|array|null $tag = null,
         AssetSort|string|null $sort = null,
-        ?string $cursor = null,
-        ?int $limit = null,
     ): array {
-        $query = $this->listQuery($kind, $source, $q, $favorite, $collectionId, $entityId, $sort, $cursor, $limit);
+        $query = $this->listQuery($kind, $source, $q, $favorite, $model, $tag, $sort);
 
         return ($this->send)('GET', self::withQuery('/assets', $query));
     }
 
     /**
-     * Every matching asset, page by page, following `nextCursor` until the
-     * last page.
+     * Every matching asset, one at a time.
      *
-     * The same filters and sort go out on every page, as a cursor only works
-     * with the ones it was issued for. `$limit` sets the page size, not the
-     * total; stop iterating to stop fetching. The arguments are checked when
-     * this is called, not when iteration starts.
+     * The listing answers in one response today; this still follows a
+     * `nextCursor` should the server ever send one, repeating every filter
+     * unchanged. The arguments are checked when this is called, not when
+     * iteration starts.
      *
-     * @param AssetSource|string|list<AssetSource|string>|null $source
+     * @param string|list<string>|null $model
+     * @param string|list<string>|null $tag
      *
      * @return \Generator<int, array<string,mixed>>
      */
     public function iterAll(
         ?string $kind = null,
-        AssetSource|string|array|null $source = null,
+        AssetSource|string|null $source = null,
         ?string $q = null,
         ?bool $favorite = null,
-        ?string $collectionId = null,
-        ?string $entityId = null,
+        string|array|null $model = null,
+        string|array|null $tag = null,
         AssetSort|string|null $sort = null,
-        ?string $cursor = null,
-        ?int $limit = null,
     ): \Generator {
-        $query = $this->listQuery($kind, $source, $q, $favorite, $collectionId, $entityId, $sort, $cursor, $limit);
+        $query = $this->listQuery($kind, $source, $q, $favorite, $model, $tag, $sort);
 
         return $this->pages('/assets', $query, 'asset listing');
     }
 
     /**
-     * One asset with a fresh private `previewUrl`.
+     * One asset with a fresh short-lived signed `url`.
      *
-     * `GET /api/v1/assets/{assetId}`. An unknown asset, another account's
-     * asset and one in a library this key does not reach are all answered with
-     * the same 404.
+     * `GET /api/v1/assets/{assetId}`. An unknown asset and one in a library this
+     * key does not reach are answered with the same 404.
      *
      * @return array<string,mixed>
      */
@@ -2822,17 +2716,18 @@ final class SparkRayAssets
     }
 
     /**
-     * Rename an asset, mark or unmark it as a favorite, or both; returns the
-     * updated asset.
+     * Rename an asset, mark or unmark it as a favorite, replace its tags, or
+     * any combination; returns the updated asset.
      *
      * `PATCH /api/v1/assets/{assetId}`. Only the fields you pass change, and
-     * the `uri` stays the same. Favorites belong to the library, so everyone in
-     * a team sees the same ones. Repeating the request is safe, so no
+     * the `uri` stays the same. Repeating the request is safe, so no
      * Idempotency-Key is sent.
+     *
+     * @param list<string>|null $tags Replaces every tag; an empty list clears them.
      *
      * @return array<string,mixed>
      */
-    public function update(string $assetId, ?string $name = null, ?bool $favorite = null): array
+    public function update(string $assetId, ?string $name = null, ?bool $favorite = null, ?array $tags = null): array
     {
         $body = [];
         if ($name !== null) {
@@ -2841,9 +2736,16 @@ final class SparkRayAssets
         if ($favorite !== null) {
             $body['favorite'] = $favorite;
         }
+        if ($tags !== null) {
+            foreach ($tags as $tag) {
+                if (!is_string($tag)) {
+                    throw new \InvalidArgumentException('tags must be a list of strings');
+                }
+            }
+            $body['tags'] = array_values($tags);
+        }
         if ($body === []) {
-            // The server would answer an empty body with a misleading "invalid name".
-            throw new \InvalidArgumentException('update needs a name, a favorite flag, or both');
+            throw new \InvalidArgumentException('update needs a name, a favorite flag, tags, or a combination');
         }
 
         return ($this->send)('PATCH', self::assetPath($assetId), $body);
@@ -2852,33 +2754,14 @@ final class SparkRayAssets
     /**
      * Delete an asset; returns `['id' => ..., 'deleted' => true]`.
      *
-     * `DELETE /api/v1/assets/{assetId}`. It disappears at once, is removed
-     * from every folder and character, and its `uri` stops working in new
-     * requests. Deleting an unknown or already deleted asset returns the same
-     * result, so repeating it is safe and no Idempotency-Key is sent.
+     * `DELETE /api/v1/assets/{assetId}`. Its `uri` stops working in new
+     * requests. Repeating the call is safe, so no Idempotency-Key is sent.
      *
      * @return array<string,mixed>
      */
     public function delete(string $assetId): array
     {
         return ($this->send)('DELETE', self::assetPath($assetId));
-    }
-
-    /**
-     * The storage plan, what is stored, the limits and how many assets were
-     * saved today.
-     *
-     * `GET /api/v1/assets/usage`. `scope` says which library the key reaches
-     * (`workspaceId`, `personal`), the role it acts with and whether it may
-     * save (`canWrite`) or top up (`canTopUp`). When `canTopUp` is false (a
-     * team key whose creator is not the owner), `lifetimeTopupUsd` and
-     * `topupToNextTierUsd` are omitted, so read them with `?? null`.
-     *
-     * @return array<string,mixed>
-     */
-    public function usage(): array
-    {
-        return ($this->send)('GET', '/assets/usage');
     }
 
     /**
@@ -2893,7 +2776,7 @@ final class SparkRayAssets
      *
      * @return array<string,mixed>
      */
-    public function uploadFile(string $path, ?string $name = null, ?UploadContentType $contentType = null): array
+    public function uploadFile(string $path, ?string $name = null, UploadContentType|string|null $contentType = null): array
     {
         $uploaded = $this->client->uploadFile($path, $contentType);
         $fileId = $uploaded['fileId'] ?? $uploaded['uri'] ?? null;
@@ -2932,31 +2815,20 @@ final class SparkRayAssets
     }
 
     /**
-     * @param AssetSource|string|list<AssetSource|string>|null $source
+     * @param string|list<string>|null $model
+     * @param string|list<string>|null $tag
      *
-     * @return array<string,string|null>
+     * @return array<string,string|list<string>|null>
      */
     private function listQuery(
         ?string $kind,
-        AssetSource|string|array|null $source,
+        AssetSource|string|null $source,
         ?string $q,
         ?bool $favorite,
-        ?string $collectionId,
-        ?string $entityId,
+        string|array|null $model,
+        string|array|null $tag,
         AssetSort|string|null $sort,
-        ?string $cursor,
-        ?int $limit,
     ): array {
-        $sources = null;
-        if ($source !== null) {
-            $values = [];
-            foreach (is_array($source) ? $source : [$source] as $item) {
-                $values[] = self::sourceValue($item);
-            }
-            // An empty list filters nothing, so it is the same as leaving the filter off.
-            $sources = $values === [] ? null : implode(',', $values);
-        }
-
         $sortValue = null;
         if ($sort !== null) {
             $resolved = $sort instanceof AssetSort ? $sort : AssetSort::tryFrom($sort);
@@ -2972,16 +2844,14 @@ final class SparkRayAssets
 
         return [
             'kind' => self::optionalText($kind, 'kind'),
-            'source' => $sources,
+            'source' => $source === null ? null : self::sourceValue($source),
             'q' => self::optionalText($q, 'q'),
             // False is a filter of its own ("not favorites"), so it is sent rather than dropped;
             // only null leaves the filter off.
             'favorite' => $favorite === null ? null : ($favorite ? 'true' : 'false'),
-            'collectionId' => $collectionId === null ? null : self::identifier($collectionId, 'collectionId'),
-            'entityId' => $entityId === null ? null : self::identifier($entityId, 'entityId'),
+            'model' => self::optionalMany($model, 'model'),
+            'tag' => self::optionalMany($tag, 'tag'),
             'sort' => $sortValue,
-            'cursor' => self::optionalText($cursor, 'cursor'),
-            'limit' => self::optionalLimit($limit),
         ];
     }
 

@@ -424,20 +424,30 @@ $t = new FakeTransport([envelope($docTicket)]);
 check('a 20 MiB PDF is not refused locally and is declared as application/pdf',
     json_decode($t->calls[0]['body'], true) === ['contentType' => 'application/pdf', 'bytes' => 20 * 1024 * 1024]);
 
-// The enum must equal the pinned contract's list. scripts/check_contract.php compares against the
-// published contract over the network; this runs offline, so a forgotten case fails every local run.
-$pinned = (string) file_get_contents(__DIR__ . '/../contracts/openapi.yaml');
-$anchor = strpos($pinned, '    UploadURLRequest:');
-$pinnedTypes = [];
-if ($anchor !== false && preg_match('/contentType:\s*\{[^}]*enum:\s*\[([^\]]+)\]/', substr($pinned, $anchor, 2000), $m) === 1) {
-    $pinnedTypes = array_map('trim', explode(',', $m[1]));
+// The contract does not restrict the upload type, so neither does the client: a type outside the
+// enum is sent as given.
+$pinnedUpload = (string) file_get_contents(__DIR__ . '/../contracts/openapi.yaml');
+$uploadAnchor = strpos($pinnedUpload, '    UploadURLRequest:');
+check('the pinned contract carries no upload type enum',
+    $uploadAnchor !== false && preg_match('/contentType:[^\n]*\n(?:\s{10,}[^\n]*\n)*?\s*enum:/', substr($pinnedUpload, $uploadAnchor, 600)) !== 1);
+$t = new FakeTransport([envelope($docTicket)]);
+(new SparkRayClient(transport: $t, sleeper: $noSleep))->createUploadUrl('image/avif', 1024);
+check('a media type outside the enum is sent as given',
+    json_decode($t->calls[0]['body'], true) === ['contentType' => 'image/avif', 'bytes' => 1024]);
+check('a blank media type is refused locally',
+    refusedLocallyUpload(static fn (SparkRayClient $c) => $c->createUploadUrl(' ', 10)));
+
+/** Whether $call throws InvalidArgumentException without sending anything. */
+function refusedLocallyUpload(callable $call): bool
+{
+    global $noSleep;
+    $t = new FakeTransport([]);
+    try { $call(new SparkRayClient(transport: $t, sleeper: $noSleep)); }
+    catch (InvalidArgumentException) { return $t->calls === []; }
+    catch (Throwable) { return false; }
+
+    return false;
 }
-sort($pinnedTypes);
-$enumTypes = array_map(static fn (UploadContentType $case): string => $case->value, UploadContentType::cases());
-sort($enumTypes);
-check('the pinned contract lists upload types at all', count($pinnedTypes) >= 8, (string) count($pinnedTypes));
-check('UploadContentType equals the pinned contract enum', $enumTypes === $pinnedTypes,
-    implode(',', array_diff($pinnedTypes, $enumTypes)) . ' | ' . implode(',', array_diff($enumTypes, $pinnedTypes)));
 
 /* ── 9. download-url ───────────────────────────────────────────── */
 echo "download-url\n";
@@ -961,7 +971,7 @@ function failureOf(HttpResponse $response, ?callable $call = null): ?SparkRayErr
     global $noSleep;
     $client = new SparkRayClient(transport: new FakeTransport([$response, $response, $response]), sleeper: $noSleep);
     try {
-        ($call ?? static fn (SparkRayClient $c) => $c->assets->usage())($client);
+        ($call ?? static fn (SparkRayClient $c) => $c->assets->list())($client);
     } catch (SparkRayError $e) {
         return $e;
     }
@@ -969,17 +979,17 @@ function failureOf(HttpResponse $response, ?callable $call = null): ?SparkRayErr
     return null;
 }
 
-$e = failureOf(reasonEnvelope(400, 400, ['reason' => 'asset_library_full']));
-check('data.reason reaches the exception', $e?->reason === 'asset_library_full', (string) $e?->reason);
+$e = failureOf(reasonEnvelope(409, 409, ['reason' => 'LIBRARY_FULL']));
+check('data.reason reaches the exception', $e?->reason === 'LIBRARY_FULL', (string) $e?->reason);
 check('a known reason maps to its enum case', $e?->assetErrorReason() === AssetErrorReason::LibraryFull);
-check('a known reason drives the guidance', str_contains((string) $e?->guidance(), 'plan is full'), (string) $e?->guidance());
-check('describe() names the reason', str_contains((string) $e?->describe(), 'reason=asset_library_full'), (string) $e?->describe());
-check('the business code survives next to the reason', $e?->businessCode === 400 && $e?->status === 400);
+check('a known reason drives the guidance', str_contains((string) $e?->guidance(), 'library is full'), (string) $e?->guidance());
+check('describe() names the reason', str_contains((string) $e?->describe(), 'reason=LIBRARY_FULL'), (string) $e?->describe());
+check('the business code survives next to the reason', $e?->businessCode === 409 && $e?->status === 409);
 
-$e = failureOf(reasonEnvelope(403, 403, ['reason' => 'asset_some_future_reason']));
-check('an unknown reason is passed through unchanged', $e?->reason === 'asset_some_future_reason');
+$e = failureOf(reasonEnvelope(409, 409, ['reason' => 'SOME_FUTURE_REASON']));
+check('an unknown reason is passed through unchanged', $e?->reason === 'SOME_FUTURE_REASON');
 check('an unknown reason maps to no enum case', $e !== null && $e->assetErrorReason() === null);
-check('an unknown reason falls back to code guidance', $e !== null && !str_contains($e->guidance(), 'plan'));
+check('an unknown reason falls back to code guidance', $e !== null && !str_contains($e->guidance(), 'library is full'));
 
 foreach (['absent' => null, 'empty' => ['reason' => ''], 'not a string' => ['reason' => 42], 'a list' => ['x']] as $label => $data) {
     $e = failureOf(reasonEnvelope(400, 400, $data));
@@ -989,26 +999,25 @@ $e = failureOf(errorEnvelope(400, 40004, 'change resolution'));
 check('describe() without a reason is unchanged',
     $e?->describe() === 'change resolution (http=400 code=40004 request_id=req_err)', (string) $e?->describe());
 
-// The daily limit: 429 until 00:00 UTC, far beyond any retry ceiling. It must come back at once with
-// everything the server said, not be slept through.
-$t = new FakeTransport([reasonEnvelope(429, 429, ['reason' => 'asset_daily_limit'], ['retry-after' => '36000']), envelope([])]);
+// A 429 whose Retry-After is far beyond the client's ceiling comes back at once with everything the
+// server said, rather than being slept through.
+$t = new FakeTransport([reasonEnvelope(429, 429, null, ['retry-after' => '36000']), envelope([])]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-try { $client->assets->create(source: 'url', url: 'https://example.com/a.png'); check('the daily limit is raised at once', false); }
+try { $client->assets->create(source: 'upload', fileId: 'fil_1'); check('a very long Retry-After is raised at once', false); }
 catch (SparkRayError $e) {
-    check('the daily limit is raised at once', count($t->calls) === 1);
-    check('the daily limit keeps its reason and Retry-After',
-        $e->assetErrorReason() === AssetErrorReason::DailyLimit && $e->retryAfterSeconds === 36000.0 && $e->requestId === 'req_reason');
+    check('a very long Retry-After is raised at once', count($t->calls) === 1);
+    check('that error keeps its Retry-After and request id', $e->retryAfterSeconds === 36000.0 && $e->requestId === 'req_reason');
 }
 
 // A Retry-After inside the retry ceiling but longer than the call has left is not slept out into a
 // local timeout either.
-$t = new FakeTransport([reasonEnvelope(503, 503, ['reason' => 'asset_storage_full'], ['retry-after' => '20']), envelope([])]);
+$t = new FakeTransport([reasonEnvelope(503, 503, ['reason' => 'SOME_FUTURE_REASON'], ['retry-after' => '20']), envelope([])]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep, requestTimeoutSeconds: 5.0);
-try { $client->assets->usage(); check('a Retry-After longer than the budget is raised at once', false); }
+try { $client->assets->list(); check('a Retry-After longer than the budget is raised at once', false); }
 catch (SparkRayTimeoutError $e) { check('a Retry-After longer than the budget is raised at once', false, 'a local timeout was raised'); }
 catch (SparkRayError $e) {
     check('a Retry-After longer than the budget is raised at once', count($t->calls) === 1);
-    check('that error is the server\'s, reason included', $e->status === 503 && $e->reason === 'asset_storage_full');
+    check('that error is the server\'s, reason included', $e->status === 503 && $e->reason === 'SOME_FUTURE_REASON');
 }
 
 // waitForTerminal treats such a poll like one that timed out: it waits as asked and polls again.
@@ -1058,11 +1067,11 @@ function refusedLocally(callable $call): bool
 // create: a task output.
 $t = new FakeTransport([envelope($asset)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$saved = $client->assets->create(source: AssetSource::TaskOutput, taskId: ' job_1 ', index: 0, name: 'Hero');
+$saved = $client->assets->create(source: AssetSource::TaskOutput, taskId: ' sr_1 ', key: 'out-0', name: 'Hero');
 check('create returns the saved asset', $saved['uri'] === 'sparkray://a/ast_1');
 check('create posts to /assets', $t->calls[0]['method'] === 'POST' && $t->calls[0]['url'] === "$api/assets");
 check('create sends exactly the chosen source',
-    json_decode($t->calls[0]['body'], true) === ['source' => 'task_output', 'taskId' => 'job_1', 'index' => 0, 'name' => 'Hero'],
+    json_decode($t->calls[0]['body'], true) === ['source' => 'task_output', 'taskId' => 'sr_1', 'key' => 'out-0', 'name' => 'Hero'],
     (string) $t->calls[0]['body']);
 $sentKey = $t->calls[0]['headers']['Idempotency-Key'] ?? '';
 check('create adds an Idempotency-Key by itself', str_starts_with($sentKey, 'sparkray-') && strlen($sentKey) > 20, $sentKey);
@@ -1070,18 +1079,17 @@ check('create adds an Idempotency-Key by itself', str_starts_with($sentKey, 'spa
 // The generated key is the same on every attempt, which is what makes the retry safe.
 $t = new FakeTransport([errorEnvelope(500, 500, 'boom'), errorEnvelope(503, 503, 'busy'), envelope($asset)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$client->assets->create(source: 'task_output', taskId: 'job_1', key: 'out-0');
+$client->assets->create(source: 'task_output', taskId: 'sr_1');
 check('create is retried', count($t->calls) === 3);
 check('every attempt of one create carries the same key',
     count(array_unique(array_map(static fn (array $c): string => $c['headers']['Idempotency-Key'] ?? '', $t->calls))) === 1);
-check('an output key is sent as given', json_decode($t->calls[0]['body'], true)['key'] === 'out-0');
+check('a task output without key sends no key', !array_key_exists('key', json_decode($t->calls[0]['body'], true)));
 $t = new FakeTransport([envelope($asset), envelope($asset)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$client->assets->create(source: 'url', url: 'https://example.com/a.png');
-$client->assets->create(source: 'url', url: 'https://example.com/a.png');
+$client->assets->create(source: 'upload', fileId: 'fil_1');
+$client->assets->create(source: 'upload', fileId: 'fil_1');
 check('two separate creates get two different keys',
     $t->calls[0]['headers']['Idempotency-Key'] !== $t->calls[1]['headers']['Idempotency-Key']);
-check('a url save sends the url', json_decode($t->calls[0]['body'], true) === ['source' => 'url', 'url' => 'https://example.com/a.png']);
 
 // A caller-supplied key replays the same save.
 $t = new FakeTransport([envelope($asset)]);
@@ -1090,70 +1098,65 @@ check('a passed idempotencyKey is used verbatim', ($t->calls[0]['headers']['Idem
 check('an upload save sends the fileId', json_decode($t->calls[0]['body'], true) === ['source' => 'upload', 'fileId' => 'sparkray://f/fil_9']);
 
 foreach ([
-    'an unknown source' => static fn (SparkRayClient $c) => $c->assets->create(source: 'disk', url: 'x'),
-    'a field of another source' => static fn (SparkRayClient $c) => $c->assets->create(source: 'url', url: 'https://e.com/a.png', taskId: 'job_1'),
+    'an unknown source' => static fn (SparkRayClient $c) => $c->assets->create(source: 'disk', fileId: 'x'),
+    'the removed url source' => static fn (SparkRayClient $c) => $c->assets->create(source: 'url'),
+    'a field of another source' => static fn (SparkRayClient $c) => $c->assets->create(source: 'upload', fileId: 'fil_1', taskId: 'sr_1'),
     'an upload without fileId' => static fn (SparkRayClient $c) => $c->assets->create(source: 'upload'),
-    'a task output without taskId' => static fn (SparkRayClient $c) => $c->assets->create(source: 'task_output', index: 0),
-    'a url save without url' => static fn (SparkRayClient $c) => $c->assets->create(source: 'url', url: '  '),
-    'a negative index' => static fn (SparkRayClient $c) => $c->assets->create(source: 'task_output', taskId: 'job_1', index: -1),
-    'a blank output key' => static fn (SparkRayClient $c) => $c->assets->create(source: 'task_output', taskId: 'job_1', key: ' '),
-    'a blank idempotencyKey' => static fn (SparkRayClient $c) => $c->assets->create(source: 'url', url: 'https://e.com/a.png', idempotencyKey: ' '),
-    'an idempotencyKey over 128 characters' => static fn (SparkRayClient $c) => $c->assets->create(source: 'url', url: 'https://e.com/a.png', idempotencyKey: str_repeat('k', 129)),
-    'an idempotencyKey with a line break' => static fn (SparkRayClient $c) => $c->assets->create(source: 'url', url: 'https://e.com/a.png', idempotencyKey: "a\r\nX-Evil: 1"),
+    'a task output without taskId' => static fn (SparkRayClient $c) => $c->assets->create(source: 'task_output', key: 'a'),
+    'a blank output key' => static fn (SparkRayClient $c) => $c->assets->create(source: 'task_output', taskId: 'sr_1', key: ' '),
+    'a blank idempotencyKey' => static fn (SparkRayClient $c) => $c->assets->create(source: 'upload', fileId: 'fil_1', idempotencyKey: ' '),
+    'an idempotencyKey over 255 characters' => static fn (SparkRayClient $c) => $c->assets->create(source: 'upload', fileId: 'fil_1', idempotencyKey: str_repeat('k', 256)),
+    'an idempotencyKey with a line break' => static fn (SparkRayClient $c) => $c->assets->create(source: 'upload', fileId: 'fil_1', idempotencyKey: "a\r\nX-Evil: 1"),
 ] as $label => $call) {
     check("create refuses $label before sending", refusedLocally($call));
 }
 
 // list: every filter, as the contract spells it.
-$t = new FakeTransport([envelope(['items' => [$asset]])]);
+$t = new FakeTransport([envelope(['items' => [$asset], 'nextCursor' => null])]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$page = $client->assets->list(kind: 'image', source: [AssetSource::TaskOutput, 'upload'], q: 'hero shot', favorite: false,
-    collectionId: 'col_1', entityId: 'ety_1', sort: AssetSort::Name, cursor: 'c1', limit: 10);
+$page = $client->assets->list(kind: 'image', source: AssetSource::TaskOutput, q: 'hero shot', favorite: false,
+    model: ['m/a', 'm/b'], tag: 'hero', sort: AssetSort::Name);
 check('list returns the page', $page['items'][0]['id'] === 'ast_1');
-check('list sends every filter', queryOf($t->calls[0]) === ['kind' => 'image', 'source' => 'task_output,upload', 'q' => 'hero shot',
-    'favorite' => 'false', 'collectionId' => 'col_1', 'entityId' => 'ety_1', 'sort' => 'name', 'cursor' => 'c1', 'limit' => '10'],
-    $t->calls[0]['url']);
+check('list sends every filter', queryOf($t->calls[0]) === ['kind' => 'image', 'source' => 'task_output', 'q' => 'hero shot',
+    'favorite' => 'false', 'model' => 'm/b', 'tag' => 'hero', 'sort' => 'name'], $t->calls[0]['url']);
+check('a repeatable filter goes out as repeated parameters',
+    substr_count($t->calls[0]['url'], 'model=') === 2 && !str_contains($t->calls[0]['url'], 'model%5B'), $t->calls[0]['url']);
 check('favorite: false is sent, not dropped', str_contains($t->calls[0]['url'], 'favorite=false'));
 $t = new FakeTransport([envelope(['items' => []]), envelope(['items' => []]), envelope(['items' => []])]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $client->assets->list();
-$client->assets->list(favorite: true, sort: 'size', source: 'url');
-$client->assets->list(source: []);
+$client->assets->list(favorite: true, sort: 'size', source: 'upload');
+$client->assets->list(model: []);
 check('list with no filters sends no query at all', $t->calls[0]['url'] === "$api/assets");
-check('favorite: true and a string sort are sent', queryOf($t->calls[1]) === ['source' => 'url', 'favorite' => 'true', 'sort' => 'size']);
-check('an empty source list leaves the filter off', $t->calls[2]['url'] === "$api/assets");
+check('favorite: true and a string sort are sent', queryOf($t->calls[1]) === ['source' => 'upload', 'favorite' => 'true', 'sort' => 'size']);
+check('an empty model list leaves the filter off', $t->calls[2]['url'] === "$api/assets");
 check('list sends no Idempotency-Key', !isset($t->calls[0]['headers']['Idempotency-Key']));
 
 foreach ([
     'a blank q' => static fn (SparkRayClient $c) => $c->assets->list(q: ' '),
     'an empty kind' => static fn (SparkRayClient $c) => $c->assets->list(kind: ''),
     'an unknown sort' => static fn (SparkRayClient $c) => $c->assets->list(sort: 'newest'),
-    'an unknown source' => static fn (SparkRayClient $c) => $c->assets->list(source: ['upload', 'disk']),
-    'a blank collectionId' => static fn (SparkRayClient $c) => $c->assets->list(collectionId: ' '),
-    'a blank entityId' => static fn (SparkRayClient $c) => $c->assets->list(entityId: ''),
-    'a blank cursor' => static fn (SparkRayClient $c) => $c->assets->list(cursor: ''),
-    'a zero limit' => static fn (SparkRayClient $c) => $c->assets->list(limit: 0),
+    'an unknown source' => static fn (SparkRayClient $c) => $c->assets->list(source: 'disk'),
+    'a blank tag' => static fn (SparkRayClient $c) => $c->assets->list(tag: ['a', ' ']),
     'an unknown sort, in iterAll at call time' => static fn (SparkRayClient $c) => $c->assets->iterAll(sort: 'bogus'),
 ] as $label => $call) {
     check("list refuses $label before sending", refusedLocally($call));
 }
 
-// iterAll: follows nextCursor and repeats the filters and sort on every page.
+// iterAll: the listing is one response today; a cursor, should one appear, is followed.
 $t = new FakeTransport([
     envelope(['items' => [['id' => 'ast_1'], ['id' => 'ast_2']], 'nextCursor' => 'p2']),
-    envelope(['items' => [['id' => 'ast_3']], 'nextCursor' => 'p3']),
-    envelope(['items' => [['id' => 'ast_4']]]),
+    envelope(['items' => [['id' => 'ast_3']], 'nextCursor' => null]),
 ]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$iterator = $client->assets->iterAll(kind: 'video', favorite: true, sort: 'oldest', limit: 2);
+$iterator = $client->assets->iterAll(kind: 'video', favorite: true, sort: 'oldest');
 check('iterAll sends nothing until iterated', $t->calls === []);
 $ids = array_map(static fn (array $a): string => $a['id'], iterator_to_array($iterator, false));
-check('iterAll yields every asset across pages', $ids === ['ast_1', 'ast_2', 'ast_3', 'ast_4'], implode(',', $ids));
-check('iterAll stops on the page without nextCursor', $t->drained() && count($t->calls) === 3);
-check('the first page carries no cursor', !array_key_exists('cursor', queryOf($t->calls[0])));
-check('later pages repeat the filters and sort and move only the cursor',
-    queryOf($t->calls[2]) === ['kind' => 'video', 'favorite' => 'true', 'sort' => 'oldest', 'cursor' => 'p3', 'limit' => '2'],
-    $t->calls[2]['url']);
+check('iterAll yields every asset', $ids === ['ast_1', 'ast_2', 'ast_3'], implode(',', $ids));
+check('iterAll stops on a null nextCursor', $t->drained() && count($t->calls) === 2);
+check('a later page repeats the filters and moves only the cursor',
+    queryOf($t->calls[1]) === ['kind' => 'video', 'favorite' => 'true', 'sort' => 'oldest', 'cursor' => 'p2'],
+    $t->calls[1]['url']);
 $t = new FakeTransport([
     envelope(['items' => [['id' => 'ast_1']], 'nextCursor' => 'same']),
     envelope(['items' => [['id' => 'ast_2']], 'nextCursor' => 'same']),
@@ -1162,7 +1165,7 @@ $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 try { iterator_to_array($client->assets->iterAll(), false); check('a repeated cursor is refused instead of looping', false); }
 catch (SparkRayError $e) { check('a repeated cursor is refused instead of looping', count($t->calls) === 2 && str_contains($e->getMessage(), 'cursor')); }
 
-// get / update / delete / usage.
+// get / update / delete.
 $t = new FakeTransport([envelope($asset), envelope($asset), envelope($asset), envelope($asset)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $client->assets->get('ast_1');
@@ -1176,28 +1179,32 @@ check('update is a PATCH of only the passed fields',
     $t->calls[3]['method'] === 'PATCH' && $t->calls[3]['url'] === "$api/assets/ast_1"
     && json_decode($t->calls[3]['body'], true) === ['favorite' => false], (string) $t->calls[3]['body']);
 $t = new FakeTransport([envelope($asset)]);
-(new SparkRayClient(transport: $t, sleeper: $noSleep))->assets->update('ast_1', name: 'Renamed', favorite: true);
-check('update can rename and favorite at once', json_decode($t->calls[0]['body'], true) === ['name' => 'Renamed', 'favorite' => true]);
+(new SparkRayClient(transport: $t, sleeper: $noSleep))->assets->update('ast_1', name: 'Renamed', favorite: true, tags: ['a', 'b']);
+check('update can rename, favorite and tag at once',
+    json_decode($t->calls[0]['body'], true) === ['name' => 'Renamed', 'favorite' => true, 'tags' => ['a', 'b']]);
 check('update sends no Idempotency-Key', !isset($t->calls[0]['headers']['Idempotency-Key']));
+$t = new FakeTransport([envelope($asset)]);
+(new SparkRayClient(transport: $t, sleeper: $noSleep))->assets->update('ast_1', tags: []);
+check('an empty tag list clears the tags', ($t->calls[0]['body'] ?? '') === '{"tags":[]}', (string) $t->calls[0]['body']);
 $t = new FakeTransport([errorEnvelope(502, 502, 'bad gateway'), envelope(['id' => 'ast_1', 'deleted' => true])]);
 $deleted = (new SparkRayClient(transport: $t, sleeper: $noSleep))->assets->delete('sparkray://a/ast_1');
 check('delete is a DELETE with no body', $t->calls[0]['method'] === 'DELETE' && $t->calls[0]['body'] === null
     && $t->calls[0]['url'] === "$api/assets/ast_1");
 check('delete is retried without an Idempotency-Key', count($t->calls) === 2 && $deleted['deleted'] === true
     && !isset($t->calls[0]['headers']['Idempotency-Key']));
-$t = new FakeTransport([envelope(['scope' => ['personal' => true, 'canWrite' => true, 'canTopUp' => false], 'createdToday' => 3])]);
-$usage = (new SparkRayClient(transport: $t, sleeper: $noSleep))->assets->usage();
-check('usage reads /assets/usage', $t->calls[0]['method'] === 'GET' && $t->calls[0]['url'] === "$api/assets/usage");
-check('usage hands back scope', $usage['scope']['canTopUp'] === false);
 
 foreach ([
     'an empty asset id' => static fn (SparkRayClient $c) => $c->assets->get('  '),
     'a bare sparkray://a/ prefix' => static fn (SparkRayClient $c) => $c->assets->get('sparkray://a/'),
     'an asset id with a line break' => static fn (SparkRayClient $c) => $c->assets->delete("ast_1\nX-Evil: 1"),
     'an update with nothing to change' => static fn (SparkRayClient $c) => $c->assets->update('ast_1'),
+    'a tag that is not a string' => static fn (SparkRayClient $c) => $c->assets->update('ast_1', tags: [1]),
 ] as $label => $call) {
     check("the asset calls refuse $label before sending", refusedLocally($call));
 }
+check('routes the contract does not have are gone',
+    !method_exists(SparkRayAssets::class, 'usage') && !class_exists('SparkRay\\SparkRayAssetCharacters')
+    && !property_exists(SparkRayAssets::class, 'characters'));
 
 // uploadFile: the three upload steps, then one save of the committed file.
 $tmpDir = sys_get_temp_dir() . '/sparkray-assets-' . bin2hex(random_bytes(4));
@@ -1231,36 +1238,8 @@ catch (SparkRayUploadError $e) { check('a failed upload saves nothing', count($t
 array_map('unlink', glob($tmpDir . '/*'));
 rmdir($tmpDir);
 
-// Characters: read-only.
-$character = ['id' => 'ety_1', 'kind' => 'character', 'name' => 'Mia', 'assets' => [$asset], 'count' => 1];
-$t = new FakeTransport([envelope(['items' => [$character]]), envelope($character),
-    envelope(['items' => [$character], 'nextCursor' => 'n2']), envelope(['items' => [['id' => 'ety_2']]])]);
-$client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$client->assets->characters->list(assetId: 'sparkray://a/ast_1', limit: 5);
-$mia = $client->assets->characters->get('ety_1');
-$all = iterator_to_array($client->assets->characters->iterAll(assetId: 'ast_1'), false);
-check('characters list filters by a normalised asset id',
-    $t->calls[0]['method'] === 'GET' && str_starts_with($t->calls[0]['url'], "$api/assets/entities?")
-    && queryOf($t->calls[0]) === ['assetId' => 'ast_1', 'limit' => '5'], $t->calls[0]['url']);
-check('characters get reads one character', $t->calls[1]['url'] === "$api/assets/entities/ety_1" && $mia['assets'][0]['uri'] === 'sparkray://a/ast_1');
-check('characters iterAll follows nextCursor', array_column($all, 'id') === ['ety_1', 'ety_2']
-    && queryOf($t->calls[3]) === ['assetId' => 'ast_1', 'cursor' => 'n2']);
-foreach ([
-    'an empty character id' => static fn (SparkRayClient $c) => $c->assets->characters->get(' '),
-    'a zero limit' => static fn (SparkRayClient $c) => $c->assets->characters->list(limit: 0),
-    'an empty asset filter' => static fn (SparkRayClient $c) => $c->assets->characters->iterAll(assetId: ''),
-] as $label => $call) {
-    check("characters refuse $label before sending", refusedLocally($call));
-}
-check('characters expose no way to write',
-    array_values(array_filter(
-        array_map(static fn (ReflectionMethod $m): string => $m->getName(),
-            (new ReflectionClass(SparkRayAssetCharacters::class))->getMethods(ReflectionMethod::IS_PUBLIC)),
-        static fn (string $n): bool => $n !== '__construct',
-    )) === ['list', 'iterAll', 'get']);
-
-// The asset enums must equal the pinned contract's lists; scripts/check_contract.php does the same
-// against the published contract over the network.
+// The enums must equal the pinned contract's lists; scripts/check_contract.php does the same.
+$pinned = (string) file_get_contents(__DIR__ . '/../contracts/openapi.yaml');
 /** The values of the first inline enum found after $anchor and then $field in the pinned contract. */
 function pinnedEnum(string $contract, string $anchor, string $field, int $window = 8000): array
 {
@@ -1281,6 +1260,7 @@ $enumValues = static function (string $enum): array {
     return $values;
 };
 foreach ([
+    'TaskState' => [TaskState::class, '    TaskRecord:', '        state:'],
     'AssetErrorReason' => [AssetErrorReason::class, '    ErrorEnvelope:', '                reason:'],
     'AssetSort' => [AssetSort::class, 'operationId: listAssets', 'name: sort'],
     'AssetSource' => [AssetSource::class, '    AssetCreateRequest:', 'source:'],
@@ -1289,7 +1269,7 @@ foreach ([
     check("$label equals the pinned contract enum", $fromContract !== [] && $enumValues($enum) === $fromContract,
         implode(',', $fromContract) . ' | ' . implode(',', $enumValues($enum)));
 }
-check('every asset reason has its own guidance',
+check('every reason has its own guidance',
     count(array_unique(array_map(static fn (AssetErrorReason $r): string => $r->guidance(), AssetErrorReason::cases())))
     === count(AssetErrorReason::cases()));
 
@@ -1374,10 +1354,22 @@ $source = (string) file_get_contents($sourcePath);
 // Assert something was actually read first: an empty string would satisfy every banned-word check
 // below, which is the worst part of the bug above - the guard was green while switched off.
 check('the redline scan reads the published client source', strlen($source) > 10000, $sourcePath . ' read ' . strlen($source) . ' bytes');
-foreach (['KIE', 'kie.ai', 'WaveSpeed', 'wavespeed', 'Atlas', 'atlascloud', 'NamiFusion', 'namifusion',
-          'Sandbase', 'MuleRouter', 'SiftQ', 'Cloudwise', 'Novita', 'credits', 'procurement', 'margin'] as $banned) {
-    check("no '$banned' in source", stripos($source, $banned) === false);
+// Third-party names are not listed here on purpose: a ban-list spelled out in a test is itself a copy
+// of every name it bans. The workspace brand scanner covers names and pricing words across the whole
+// tree and the git history. What this test pins down is structural and needs no list of names: every
+// host the published source, README and examples link to is one this package means to send people to.
+$allowedHosts = ['sparkray.ai', 'api.sparkray.ai', 'status.sparkray.ai', 'github.com', 'example.com', 'getcomposer.org'];
+$linkedHosts = [];
+$published = [$sourcePath, __DIR__ . '/../README.md', ...glob(__DIR__ . '/../examples/*.php')];
+foreach ($published as $publishedFile) {
+    preg_match_all('#https?://([A-Za-z0-9.-]+)#', (string) file_get_contents($publishedFile), $hostMatches);
+    foreach ($hostMatches[1] as $host) {
+        $linkedHosts[strtolower($host)] = basename($publishedFile);
+    }
 }
+$foreignHosts = array_diff(array_keys($linkedHosts), $allowedHosts);
+check('the published files link only to SparkRay, GitHub and placeholder hosts', $foreignHosts === [],
+    implode(', ', $foreignHosts));
 // Nothing in a public repository may be written in Chinese - not the code, not the comments, not the
 // docblocks. This repository is read by developers worldwide, and a comment they cannot read is
 // worse than no comment: it looks like documentation while explaining nothing.
