@@ -15,8 +15,8 @@ generation is asynchronous — you quote a request for free, create the task (th
 then wait for it or receive a webhook, and read the result.
 
 This package wraps that workflow for PHP 8.1+: model catalogue, free quotes with a fail-closed spend
-guard, task creation and polling, uploads, the asset library, balance and usage, typed errors with a
-bounded retry policy, and webhook signature verification. It is a single file with no library
+guard, task creation and polling, uploads, the asset library, balance and usage, streamed text
+answers, typed errors with a bounded retry policy, and webhook signature verification. It is a single file with no library
 dependencies.
 
 ## Install
@@ -225,7 +225,8 @@ from 0.5 seconds, capped at 8 seconds. A `Retry-After` is honoured when present;
 seconds (`maxRetryAfterSeconds`) is not slept through — the error comes back with its
 `$retryAfterSeconds`. Reads, quotes, the content purge, and creates or retries (which always carry an
 idempotency key, reused on every attempt) are retried on network errors, timeouts, 429 and
-500/502/503/504. 402, 403, 404 and 409 are never retried, nor is a 429 for too many active tasks.
+500/502/503/504. 402, 403, 404 and 409 are never retried, nor is a 429 for too many active tasks,
+nor is a stream.
 
 ## Webhooks
 
@@ -372,10 +373,31 @@ foreach ($client->iterTasks(state: 'succeeded', from: '2026-12-01') as $record) 
 
 ## Text models
 
-The OpenAI-compatible endpoints under `https://api.sparkray.ai/v1` (chat completions, responses,
-messages, embeddings, speech, images, videos) are not wrapped here; point an OpenAI-compatible PHP
-client at that base URL. To show a chat model a local image, video or audio file, upload it with this
-package and put the returned `sparkray://f/…` URI into the content part.
+```php
+use SparkRay\SparkRayStreamError;
+
+try {
+    $answer = $client->collectStream('TEXT_MODEL_ID_FROM_CATALOG', [
+        'messages' => [['role' => 'user', 'content' => 'Name three uses for a lantern.']],
+    ]);
+    echo $answer->text, "\n";
+} catch (SparkRayStreamError $error) {
+    // The answer did not complete: $error->partialText arrived, $error->taskId holds the charge.
+}
+```
+
+`collectStream()` runs a text model through the streamed endpoint (paid) and returns once the stream
+has ended: `$answer->text` is the whole answer, `$answer->chunks` the chat-completion chunks as
+received, and `$answer->taskId` the task that holds the charge. It does not hand you tokens one by one.
+It is never retried — a retry is a second paid request. A failure before the stream starts is the same
+typed error as any other call; an `error` event inside the stream, or a response that is not an event
+stream, throws `SparkRayStreamError`; a stream that ends without its `[DONE]` marker throws
+`SparkRayStreamInterruptedError`. Both keep `$partialText` and `$taskId`.
+
+For token-by-token output and the other OpenAI-compatible endpoints under `https://api.sparkray.ai/v1`
+(chat completions, responses, messages, embeddings, speech, images, videos), point an
+OpenAI-compatible PHP client at that base URL. To show a chat model a local image, video or audio
+file, upload it with this package and put the returned `sparkray://f/…` URI into the content part.
 
 ## Troubleshooting
 

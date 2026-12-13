@@ -27,6 +27,11 @@ Aligns the client with the v2 API contract pinned in `contracts/openapi.yaml`. S
   the client-side `SparkRaySpendGuardError` (with `SparkRayQuoteUnusableError`,
   `SparkRayBudgetExceededError`), `SparkRayWaitTimeoutError` and `SparkRayTaskFailedError`. Every
   `SparkRayError` now also exposes `$errorType` and `$errorCode`.
+- `SparkRayClient::collectStream()` and `StreamResult`: runs a text model through
+  `POST /api/v1/jobs/stream` and returns the whole answer once the stream has ended. It is never
+  retried. An `error` event, or a response that is not an event stream, throws `SparkRayStreamError`;
+  an end without `[DONE]` throws `SparkRayStreamInterruptedError`. Both carry `$partialText` and
+  `$taskId`.
 - Webhook deliveries expose `$deliveryId`, `isTest()` and `state()`; `verify()` accepts
   `previousSignature`, `deliveryId` and `event`.
 - Examples: `check-connection.php` (read-only), `quote.php` (quote only), `run-example.php` (paid only

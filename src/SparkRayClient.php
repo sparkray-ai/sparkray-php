@@ -20,7 +20,8 @@
  *
  * Scope: SparkRay is mostly image, video and audio generation, which is
  * asynchronous — create a task, then poll or receive a webhook. That is what this
- * client wraps, plus the streamed text endpoint `/api/v1/jobs/stream`. The
+ * client wraps, plus the streamed text endpoint `/api/v1/jobs/stream`, whose
+ * whole answer {@see SparkRayClient::collectStream()} returns. The
  * OpenAI-compatible endpoints under `/v1` (chat completions, responses,
  * messages, embeddings, speech, images, videos) are not wrapped here: point an
  * OpenAI-compatible client at `https://api.sparkray.ai/v1` for those. A local
@@ -711,6 +712,54 @@ final class SparkRayUploadError extends SparkRayError
 {
 }
 
+/**
+ * A streamed answer failed after the stream had started, or the response was
+ * not an event stream at all.
+ *
+ * `$partialText` holds the text that arrived before the failure and `$taskId`
+ * the task that holds the charge (`X-SparkRay-Task-Id`), when the server sent
+ * it. For an `error` object inside the stream, `$errorType` and `$errorCode`
+ * carry its `type` and `code`. Never retried automatically: sending the
+ * request again is a second paid request.
+ */
+class SparkRayStreamError extends SparkRayError
+{
+    public function __construct(
+        string $message,
+        public readonly ?string $taskId = null,
+        public readonly string $partialText = '',
+        int $status = 0,
+        string $requestId = '',
+        ?string $errorType = null,
+        ?string $errorCode = null,
+    ) {
+        parent::__construct(
+            $message,
+            status: $status,
+            requestId: $requestId,
+            errorType: $errorType,
+            errorCode: $errorCode,
+        );
+    }
+
+    public function isRetryable(): bool
+    {
+        return false;
+    }
+
+    public function guidance(): string
+    {
+        return 'The streamed answer did not complete. partialText holds what arrived and taskId names the task '
+            . 'that holds the charge. Streams are never retried automatically: sending the request again is a '
+            . 'second paid request.';
+    }
+}
+
+/** The stream ended without `data: [DONE]`: the answer in `$partialText` is incomplete. */
+final class SparkRayStreamInterruptedError extends SparkRayStreamError
+{
+}
+
 /** A webhook delivery failed verification and must be discarded, not processed. */
 final class SparkRayWebhookError extends \RuntimeException
 {
@@ -744,6 +793,29 @@ final class QuoteCheck
         public readonly string $expectedCost,
         public readonly ?int $maxCostNanos,
         public readonly array $quote,
+    ) {
+    }
+}
+
+/* -- Streamed text result -------------------------------------------------- */
+
+/**
+ * A complete streamed answer ({@see SparkRayClient::collectStream()}): the
+ * stream ended with `data: [DONE]`.
+ *
+ * `$text` is the `choices[].delta.content` of every chunk, concatenated;
+ * `$chunks` are the decoded chat-completion chunks as received. `$taskId` is
+ * `X-SparkRay-Task-Id`, the task that holds the charge.
+ */
+final class StreamResult
+{
+    /** @param list<array<string,mixed>> $chunks */
+    public function __construct(
+        public readonly string $text,
+        public readonly array $chunks,
+        public readonly ?string $taskId,
+        public readonly ?string $model,
+        public readonly string $requestId,
     ) {
     }
 }
@@ -1039,6 +1111,13 @@ final class SparkRayClient
      * covers 90 MiB at ~1.2 Mbps.
      */
     public const UPLOAD_TIMEOUT_SECONDS = 600.0;
+
+    /**
+     * Local ceiling for one whole streamed answer in
+     * {@see self::collectStream()}, which returns only when the stream ends.
+     * A local default, not a platform limit; pass `timeoutSeconds` to change it.
+     */
+    public const STREAM_TIMEOUT_SECONDS = 300.0;
 
     /**
      * Local polling deadline until a task record with a readable `deadlineAt`
@@ -1711,6 +1790,180 @@ final class SparkRayClient
             retryable: true,
             capability: 'purge_tasks',
         ));
+    }
+
+    /* -- Streamed text ------------------------------------------------------ */
+
+    /**
+     * Run a text model and return its whole streamed answer. **Paid.**
+     *
+     * `POST /api/v1/jobs/stream` with `{model, input}` answers `text/event-stream`:
+     * chat-completion chunks as `data: {…}` lines, terminated by `data: [DONE]`.
+     * This method reads the response to its end and then returns it, so the
+     * tokens are not delivered one by one; for that, use an OpenAI-compatible
+     * client against `/v1/chat/completions`.
+     *
+     * Exactly one request is sent: a stream is never retried, because a retry
+     * is a second paid request. In order:
+     *
+     *  - a non-2xx answer, or a JSON error body, raises the same typed
+     *    {@see SparkRayError} as any other call (402, 403, 429, 502, 503 …);
+     *    nothing was streamed;
+     *  - a 2xx answer that is not `text/event-stream` raises
+     *    {@see SparkRayStreamError};
+     *  - an `error` object inside a `data:` line, or a line that is not a JSON
+     *    object, raises {@see SparkRayStreamError} with the text so far;
+     *  - an end of stream without `data: [DONE]` raises
+     *    {@see SparkRayStreamInterruptedError} with the text so far.
+     *
+     * Each of those carries `$taskId` (`X-SparkRay-Task-Id`) when the server
+     * sent it. A local timeout or a network failure raises
+     * {@see SparkRayTimeoutError} or {@see SparkRayTransportError}, and then
+     * the partial text is not available.
+     *
+     * @param array<string,mixed> $input          Chat-completion parameters such as `messages` and `max_tokens`.
+     * @param string|null         $idempotencyKey Sent as `Idempotency-Key` when given.
+     * @param float|null          $timeoutSeconds Ceiling for the whole stream; defaults to
+     *                                            {@see self::STREAM_TIMEOUT_SECONDS}.
+     */
+    public function collectStream(
+        string $model,
+        array $input = [],
+        ?string $idempotencyKey = null,
+        ?float $timeoutSeconds = null,
+    ): StreamResult {
+        $timeout = $timeoutSeconds ?? self::STREAM_TIMEOUT_SECONDS;
+        if ($timeout <= 0) {
+            throw new \InvalidArgumentException('timeoutSeconds must be positive');
+        }
+        $headers = [
+            'Accept' => 'text/event-stream',
+            'Authorization' => 'Bearer ' . $this->apiKey,
+            'User-Agent' => self::userAgent(),
+            'Content-Type' => 'application/json',
+        ];
+        if ($idempotencyKey !== null) {
+            $headers['Idempotency-Key'] = $this->idempotencyHeader($idempotencyKey);
+        }
+        $encoded = json_encode(
+            ['model' => $this->requireIdentifier($model, 'model'), 'input' => self::jsonObject($input)],
+            JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
+        );
+        if (strlen($encoded) > self::MAX_REQUEST_BYTES) {
+            throw new SparkRayInvalidRequestError(sprintf(
+                'the encoded request is %d bytes; the limit is %d',
+                strlen($encoded),
+                self::MAX_REQUEST_BYTES,
+            ), status: 413, businessCode: 413);
+        }
+
+        // One attempt only. Timeouts and transport failures propagate unchanged.
+        $response = $this->transport->send(
+            'POST',
+            $this->baseUrl . self::JOBS . '/jobs/stream',
+            $headers,
+            $encoded,
+            $timeout,
+        );
+
+        $taskId = $response->header('X-SparkRay-Task-Id');
+        $taskId = $taskId === null || $taskId === '' ? null : $taskId;
+        $requestId = $response->header('X-SparkRay-Request-Id') ?? $response->header('X-Request-Id') ?? '';
+        $contentType = strtolower($response->header('Content-Type') ?? '');
+        $httpOk = $response->status >= 200 && $response->status < 300;
+
+        // Status and content type are checked before anything is parsed as a stream.
+        if (!$httpOk || !str_contains($contentType, 'text/event-stream')) {
+            $decoded = json_decode($response->body, true);
+            $isObject = is_array($decoded) && ($decoded === [] || !array_is_list($decoded));
+            $reportsError = $isObject && (isset($decoded['error']) || ($decoded['code'] ?? 200) !== 200);
+            if (!$httpOk || $reportsError) {
+                throw self::errorFor($response, $isObject ? $decoded : null, false, 'run_models');
+            }
+            throw new SparkRayStreamError(
+                sprintf(
+                    'expected text/event-stream, got %s',
+                    $contentType === '' ? 'no content type' : $contentType,
+                ),
+                taskId: $taskId,
+                status: $response->status,
+                requestId: $requestId,
+            );
+        }
+
+        $text = '';
+        $chunks = [];
+        $done = false;
+        foreach (preg_split('/\r\n|\r|\n/', $response->body) ?: [] as $line) {
+            // Blank separators, comments (":" keep-alives) and event:, id: or retry: fields carry no
+            // payload here.
+            if (!str_starts_with($line, 'data:')) {
+                continue;
+            }
+            $data = trim(substr($line, 5));
+            if ($data === '') {
+                continue;
+            }
+            if ($data === '[DONE]') {
+                $done = true;
+                break;
+            }
+            $event = json_decode($data, true);
+            if (!is_array($event) || ($event !== [] && array_is_list($event))) {
+                throw new SparkRayStreamError(
+                    'the stream carried an event that is not a JSON object',
+                    taskId: $taskId,
+                    partialText: $text,
+                    status: $response->status,
+                    requestId: $requestId,
+                );
+            }
+            if (array_key_exists('error', $event) && $event['error'] !== null) {
+                $detail = $event['error'];
+                $message = is_array($detail) && is_string($detail['message'] ?? null) && $detail['message'] !== ''
+                    ? $detail['message']
+                    : (is_string($detail) && $detail !== '' ? $detail : 'the stream reported an error');
+                $type = is_array($detail) && is_string($detail['type'] ?? null) ? $detail['type'] : null;
+                $code = is_array($detail) ? ($detail['code'] ?? null) : null;
+                throw new SparkRayStreamError(
+                    $message,
+                    taskId: $taskId,
+                    partialText: $text,
+                    status: $response->status,
+                    requestId: $requestId,
+                    errorType: $type,
+                    errorCode: is_string($code) || is_int($code) ? (string) $code : null,
+                );
+            }
+            $chunks[] = $event;
+            foreach (is_array($event['choices'] ?? null) ? $event['choices'] : [] as $choice) {
+                $delta = is_array($choice) ? ($choice['delta'] ?? null) : null;
+                if (is_array($delta) && is_string($delta['content'] ?? null)) {
+                    $text .= $delta['content'];
+                }
+            }
+        }
+
+        if (!$done) {
+            throw new SparkRayStreamInterruptedError(
+                'the stream ended without [DONE], so the answer is incomplete. It is not retried automatically: '
+                . 'sending the request again is a second paid request.',
+                taskId: $taskId,
+                partialText: $text,
+                status: $response->status,
+                requestId: $requestId,
+            );
+        }
+
+        $servedModel = $response->header('X-SparkRay-Model');
+
+        return new StreamResult(
+            text: $text,
+            chunks: $chunks,
+            taskId: $taskId,
+            model: $servedModel === null || $servedModel === '' ? null : $servedModel,
+            requestId: $requestId,
+        );
     }
 
     /* -- Account and history ----------------------------------------------- */

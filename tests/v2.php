@@ -1,8 +1,8 @@
 <?php
 
 /**
- * Tests for the v2 contract: both error dialects, the retry policy, the unified task endpoints
- * and the spend guard (webhook verification is in unit.php). Offline: every response comes from a scripted
+ * Tests for the v2 contract: both error dialects, the retry policy, the unified task endpoints,
+ * the spend guard and streamed text (webhook verification is in unit.php). Offline: every response comes from a scripted
  * transport, and every fixture is shaped like the contract's own examples.
  */
 
@@ -402,6 +402,104 @@ check('polling starts near 2 s and backs off to at most 5 s',
 $t = new ScriptedTransport([envError(503, 503, 'busy'), envError(503, 503, 'busy'), envError(503, 503, 'busy'), bare($done)]);
 $final = (new SparkRayClient(transport: $t, sleeper: $noSleep))->waitForTerminal('sr_1', timeoutSeconds: 60.0);
 check('transient poll errors are retried inside the wait', $final['state'] === 'succeeded' && count($t->calls) === 4);
+
+/* -- Streamed text -------------------------------------------------------- */
+echo "streamed text\n";
+/** A `text/event-stream` answer: the given lines, newline-separated, as the server writes them. */
+function sse(array $lines, int $status = 200, string $eol = "\n", array $headers = []): HttpResponse
+{
+    return new HttpResponse($status, $headers + [
+        'content-type' => 'text/event-stream; charset=utf-8',
+        'x-sparkray-task-id' => 'sr_stream',
+        'x-sparkray-model' => 'pub/text-model/chat',
+        'x-sparkray-request-id' => 'req_stream',
+    ], implode($eol, $lines) . $eol);
+}
+$chunk = static fn (string $content): string => 'data: ' . json_encode(
+    ['id' => 'c1', 'object' => 'chat.completion.chunk', 'choices' => [['index' => 0, 'delta' => ['content' => $content]]]],
+    JSON_THROW_ON_ERROR,
+);
+$roleChunk = 'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"}}]}';
+$complete = [': keep-alive', '', $roleChunk, '', $chunk('Hel'), '', 'data:' . substr($chunk('lo'), 6), '', 'data: [DONE]', ''];
+$streamInput = ['messages' => [['role' => 'user', 'content' => 'hi']]];
+
+$t = new ScriptedTransport([sse($complete)]);
+$result = (new SparkRayClient(transport: $t, sleeper: $noSleep))->collectStream('pub/text-model/chat', $streamInput);
+check('a complete stream returns the concatenated text', $result->text === 'Hello', $result->text);
+check('... every chunk as decoded', count($result->chunks) === 3 && $result->chunks[1]['choices'][0]['delta']['content'] === 'Hel');
+check('... and the task, model and request IDs from the headers',
+    $result->taskId === 'sr_stream' && $result->model === 'pub/text-model/chat' && $result->requestId === 'req_stream');
+check('the stream is one POST to /api/v1/jobs/stream',
+    count($t->calls) === 1 && $t->calls[0]['method'] === 'POST' && $t->calls[0]['url'] === 'https://api.sparkray.ai/api/v1/jobs/stream');
+check('the stream asks for text/event-stream', ($t->calls[0]['headers']['Accept'] ?? '') === 'text/event-stream');
+check('the stream sends exactly model and input',
+    json_decode((string) $t->calls[0]['body'], true) === ['model' => 'pub/text-model/chat', 'input' => $streamInput]);
+check('no Idempotency-Key unless one is given', !isset($t->calls[0]['headers']['Idempotency-Key']));
+check('the stream gets its own, longer timeout', $t->calls[0]['timeout'] === SparkRayClient::STREAM_TIMEOUT_SECONDS);
+
+$t = new ScriptedTransport([sse($complete, eol: "\r\n")]);
+$result = (new SparkRayClient(transport: $t, sleeper: $noSleep))->collectStream('m', idempotencyKey: 'chat-42', timeoutSeconds: 12.5);
+check('CRLF line endings parse the same', $result->text === 'Hello', $result->text);
+check('a given Idempotency-Key and timeout are used', ($t->calls[0]['headers']['Idempotency-Key'] ?? '') === 'chat-42' && $t->calls[0]['timeout'] === 12.5);
+check('an empty input is sent as an object', str_contains((string) $t->calls[0]['body'], '"input":{}'), (string) $t->calls[0]['body']);
+
+/** What collectStream throws for these responses, plus how many requests it made. */
+function streamFailure(array $responses): array
+{
+    global $noSleep;
+    $t = new ScriptedTransport($responses);
+    try {
+        (new SparkRayClient(transport: $t, sleeper: $noSleep))->collectStream('m', ['messages' => []]);
+    } catch (SparkRayError $e) {
+        return [$e, count($t->calls)];
+    }
+
+    return [null, count($t->calls)];
+}
+
+// Failures before the stream starts are ordinary typed errors, and none is retried.
+[$e, $calls] = streamFailure(array_fill(0, 3, envError(402, 40201, 'insufficient balance')));
+check('a 402 envelope before the stream is an insufficient-balance error, sent once',
+    $e instanceof SparkRayInsufficientBalanceError && $calls === 1, $e === null ? 'nothing thrown' : get_class($e));
+[$e, $calls] = streamFailure(array_fill(0, 3, envError(503, 503, 'this model is temporarily unavailable; please retry shortly')));
+check('a 503 before the stream is a server error and is never retried', $e instanceof SparkRayServerError && $calls === 1, (string) $calls);
+[$e, $calls] = streamFailure(array_fill(0, 3, envError(429, 429, 'rate limited', headers: ['retry-after' => '1'])));
+check('a 429 before the stream is never retried', $e instanceof SparkRayRateLimitError && $calls === 1, (string) $calls);
+[$e] = streamFailure([envError(403, 403, 'forbidden')]);
+check('a plain 403 names the run_models permission', $e instanceof SparkRayPermissionError && str_contains($e->getMessage(), 'run_models'));
+[$e] = streamFailure([new HttpResponse(200, ['content-type' => 'application/json'], json_encode(['code' => 40301, 'msg' => 'model not allowed']))]);
+check('a JSON error envelope under HTTP 200 becomes its typed error', $e instanceof SparkRayModelNotAllowedError && $e->status === 403);
+[$e] = streamFailure([new HttpResponse(502, ['content-type' => 'text/html'], '<html>bad gateway</html>')]);
+check('an HTML 502 is a server error, not a parse crash', $e instanceof SparkRayServerError && $e->status === 502);
+[$e] = streamFailure([new HttpResponse(200, ['content-type' => 'text/html', 'x-sparkray-task-id' => 'sr_x'], '<html>portal</html>')]);
+check('a 2xx that is not an event stream is a stream error',
+    $e instanceof \SparkRay\SparkRayStreamError && !$e instanceof \SparkRay\SparkRayStreamInterruptedError
+    && str_contains($e->getMessage(), 'text/html') && $e->taskId === 'sr_x');
+[$e, $calls] = streamFailure([new \SparkRay\SparkRayTimeoutError('slow'), sse($complete)]);
+check('a local timeout propagates and the stream is not resent', $e instanceof \SparkRay\SparkRayTimeoutError && $calls === 1);
+
+// Failures inside the stream keep the text that already arrived.
+[$e] = streamFailure([sse([$chunk('Par'), '', 'data: {"error":{"message":"upstream failed","type":"api_error","code":"upstream_error"}}', '', 'data: [DONE]', ''])]);
+check('an error object in a data line is a stream error with the partial text',
+    $e instanceof \SparkRay\SparkRayStreamError && !$e instanceof \SparkRay\SparkRayStreamInterruptedError
+    && $e->getMessage() === 'upstream failed' && $e->partialText === 'Par'
+    && $e->errorType === 'api_error' && $e->errorCode === 'upstream_error' && $e->taskId === 'sr_stream');
+check('a stream error is never retryable', $e !== null && !$e->isRetryable() && str_contains($e->guidance(), 'second paid request'));
+[$e] = streamFailure([sse([$chunk('Par'), '', $chunk('tial'), ''])]);
+check('an end without [DONE] is an interrupted stream with the partial text and task ID',
+    $e instanceof \SparkRay\SparkRayStreamInterruptedError && $e->partialText === 'Partial' && $e->taskId === 'sr_stream'
+    && $e->requestId === 'req_stream', $e === null ? 'nothing thrown' : get_class($e));
+[$e] = streamFailure([sse([])]);
+check('an empty event stream is interrupted, not a success', $e instanceof \SparkRay\SparkRayStreamInterruptedError && $e->partialText === '');
+[$e] = streamFailure([sse([$chunk('ok'), '', 'data: not json', '', 'data: [DONE]', ''])]);
+check('a data line that is not JSON is a stream error, not a crash',
+    $e instanceof \SparkRay\SparkRayStreamError && !$e instanceof \SparkRay\SparkRayStreamInterruptedError && $e->partialText === 'ok');
+check('the stream errors are SparkRayErrors',
+    is_subclass_of(\SparkRay\SparkRayStreamInterruptedError::class, \SparkRay\SparkRayStreamError::class)
+    && is_subclass_of(\SparkRay\SparkRayStreamError::class, SparkRayError::class));
+$t = new ScriptedTransport([]);
+try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->collectStream('m', timeoutSeconds: 0.0); check('a non-positive stream timeout is refused', false); }
+catch (InvalidArgumentException) { check('a non-positive stream timeout is refused before any call', $t->calls === []); }
 
 /* @@ more sections are appended below @@ */
 
