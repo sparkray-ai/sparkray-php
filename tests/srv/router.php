@@ -77,6 +77,20 @@ if (str_ends_with($path, '/boom')) {
     return;
 }
 
+// -- The /v1 surface answers with a bare object, never an envelope
+if (str_starts_with($path, '/v1/')) {
+    http_response_code(200);
+    header('Content-Type: application/json');
+    header('X-SparkRay-Request-Id: r1');
+    echo json_encode([
+        'method' => $method,
+        'path' => (string) ($_SERVER['REQUEST_URI'] ?? ''),
+        'headers' => received_headers(),
+        'body' => $body,
+    ], JSON_UNESCAPED_UNICODE);
+    return;
+}
+
 // -- Everything else is echoed back
 envelope([
     'method' => $method,

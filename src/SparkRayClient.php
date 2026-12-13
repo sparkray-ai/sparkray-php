@@ -10,27 +10,22 @@
  * the asset library ({@see SparkRayClient::$assets}), where they get a stable
  * `sparkray://a/` reference that does not expire.
  *
- * Text models are deliberately out of scope: they speak the OpenAI, Anthropic
- * and Gemini wire formats, so the established PHP clients for those already work
- * against this service.
- *
  * It depends on no library: ext-json, ext-hash and either ext-curl or the
  * `https://` stream wrapper, all of which ship with a default PHP build.
  *
- * Everything here follows the published OpenAPI contract at
- * https://sparkray.ai/docs/openapi.yaml. Field names, error codes and limits are
- * quoted from it in the comments so a reader can check them against the source
- * instead of trusting this file.
+ * Everything here follows the OpenAPI contract pinned in this repository at
+ * `contracts/openapi.yaml`. Field names, error codes and limits are quoted from
+ * it in the comments so a reader can check them against the source instead of
+ * trusting this file.
  *
  * Scope: SparkRay is mostly image, video and audio generation, which is
  * asynchronous — create a task, then poll or receive a webhook. That is what this
- * client wraps. Text models speak OpenAI / Anthropic / Gemini on `/v1` and
- * `/v1beta`; for those, point an official SDK at `https://api.sparkray.ai/v1` and
- * change nothing else. There is no reason to wrap them here. The one piece of
- * this client a chat request still needs is upload: a local image, video or
- * audio file goes to a chat model as the `sparkray://f/...` URI that
- * {@see SparkRayClient::uploadFile()} returns, inside an `image_url`, `video_url`
- * or `audio_url` content part.
+ * client wraps, plus the streamed text endpoint `/api/v1/jobs/stream`. The
+ * OpenAI-compatible endpoints under `/v1` (chat completions, responses,
+ * messages, embeddings, speech, images, videos) are not wrapped here: point an
+ * OpenAI-compatible client at `https://api.sparkray.ai/v1` for those. A local
+ * image, video or audio file goes to a chat model as the `sparkray://f/...` URI
+ * that {@see SparkRayClient::uploadFile()} returns.
  *
  * Usage (every optional argument is a named argument):
  *
@@ -39,12 +34,9 @@
  *
  *   $client = new SparkRayClient();                       // reads SPARKRAY_API_KEY
  *   $file   = $client->uploadFile('/tmp/reference.png');
- *   $task   = $client->createTask(
- *       model: 'MODEL_ID_FROM_CATALOG',
- *       input: ['prompt' => 'a paper-cut city at dusk', 'image_url' => $file['uri']],
- *       idempotencyKey: SparkRayClient::idempotencyKey(),
- *   );
- *   $done = $client->waitForTerminal($task['taskId']);
+ *   $input  = ['prompt' => 'a paper-cut city at dusk', 'image_url' => $file['uri']];
+ *   $quote  = $client->quote('MODEL_ID_FROM_CATALOG', $input);      // free
+ *   $done   = $client->run('MODEL_ID_FROM_CATALOG', $input, maxCostUsd: '0.50'); // paid
  *
  * PSR-4 note: one file holds the client, its enums and its exceptions so that
  * copying a single file is enough. In a real project, split it per class.
@@ -733,6 +725,29 @@ final class SparkRayWebhookError extends \RuntimeException
     }
 }
 
+/* -- Spend guard result ---------------------------------------------------- */
+
+/**
+ * A quote that passed the spend guard ({@see SparkRayClient::checkQuote()}).
+ *
+ * Amounts are integer nano-dollars (9 fractional digits); format them with
+ * {@see SparkRayClient::formatUsd()}. `$expectedCost` is the quoted amount
+ * exactly as the server sent it: a guarded create sends it as `expectedCost`,
+ * so the server refuses (409) instead of reserving more.
+ */
+final class QuoteCheck
+{
+    /** @param array<string,mixed> $quote */
+    public function __construct(
+        public readonly int $amountNanos,
+        public readonly int $worstCaseNanos,
+        public readonly string $expectedCost,
+        public readonly ?int $maxCostNanos,
+        public readonly array $quote,
+    ) {
+    }
+}
+
 /* -- Transport ------------------------------------------------------------- */
 
 /** One HTTP response. Header names are lower-cased. */
@@ -1025,11 +1040,18 @@ final class SparkRayClient
      */
     public const UPLOAD_TIMEOUT_SECONDS = 600.0;
 
-    /** Local polling deadline. A safety bound for examples, not a platform SLA. */
+    /**
+     * Local polling deadline until a task record with a readable `deadlineAt`
+     * has been seen; from then on the wait ends at `deadlineAt` plus
+     * {@see self::WAIT_GRACE_SECONDS}. Not a platform SLA.
+     */
     public const WAIT_TIMEOUT_SECONDS = 600.0;
 
+    /** Added to a task's `deadlineAt` to form the default wait deadline. */
+    public const WAIT_GRACE_SECONDS = 60.0;
+
     public const WAIT_INTERVAL_SECONDS = 2.0;
-    public const MAX_WAIT_INTERVAL_SECONDS = 10.0;
+    public const MAX_WAIT_INTERVAL_SECONDS = 5.0;
 
     /**
      * Below this much budget left, {@see self::waitForTerminal()} stops polling.
@@ -1237,244 +1259,300 @@ final class SparkRayClient
     /**
      * Fetch one model, including its input JSON Schema.
      *
-     * `GET /api/v1/models/{model}`. Model identifiers contain slashes, so the
-     * value is URL-encoded into a single path segment as the contract's
-     * `getModel` description instructs.
+     * `GET /api/v1/models/{model}`. Model identifiers contain slashes and are
+     * sent as path segments (`/api/v1/models/<publisher>/<model>/<task>`), each
+     * segment encoded on its own, as the contract's `getModel` describes. Needs
+     * no key permission, which makes it a free read-only connectivity check.
      *
-     * The returned `inputSchema` is what the request `input` is validated
-     * against; render forms from it rather than from any static copy.
+     * The returned schema is what the request `input` is validated against;
+     * render forms from it rather than from any static copy.
      *
      * @return array<string,mixed>
      */
     public function getModel(string $model): array
     {
-        $encoded = rawurlencode($this->requireIdentifier($model, 'model'));
+        $segments = explode('/', $this->requireIdentifier($model, 'model'));
+        $encoded = implode('/', array_map('rawurlencode', $segments));
 
         return $this->requireArray($this->request('GET', self::JOBS . '/models/' . $encoded, retryable: true));
     }
 
-    /* -- Quotes and tasks -------------------------------------------------- */
+    /* -- Quotes and the spend guard ---------------------------------------- */
 
     /**
-     * Price a task without creating it.
+     * Price a task without creating it. Free and read-only.
      *
-     * `POST /api/v1/jobs/quote`. Runs the same validation and admission checks
-     * as creation, but reserves no funds and starts no generation. The response
-     * is `{quoteId, model, estimatedCost, maxCharge, currency, quantity, unit,
-     * expiresAt}`; amounts are decimal **strings** in USD, never floats — see
-     * {@see self::compareUsd()}.
+     * `POST /api/v1/jobs/quote`. Returns `{serverTime, model, amountUsd, amount,
+     * currency, unit, quantity, priceType, …}`. `amountUsd` is the amount that
+     * would be reserved for this exact input, as a decimal USD **string**;
+     * some models add `maxAmountUsd` (the worst case) and `expectedAmountUsd`.
      *
-     * The quote is signed and bound to this account, this API key and this exact
-     * request, and is valid for five minutes. Pass `quoteId` and `expectedCost`
-     * to {@see self::createTask()} to be told (business code `40901`) when the
-     * price moved, instead of silently paying the new one.
-     *
-     * A quote reserves no capacity and guarantees no future availability.
+     * A quote is an estimate, not a locked price: it reserves nothing, creates
+     * nothing and does not expire into anything. Check it with
+     * {@see self::checkQuote()} before creating, or let {@see self::run()} do
+     * quote, check and create in one call. A 503 raises
+     * {@see SparkRayPricingUnavailableError}: retry later.
      *
      * @param array<string,mixed> $input
      *
      * @return array<string,mixed>
      */
-    public function quote(string $model, array $input, ?string $callBackUrl = null): array
+    public function quote(string $model, array $input = []): array
     {
         $body = ['model' => $this->requireIdentifier($model, 'model'), 'input' => self::jsonObject($input)];
-        if ($callBackUrl !== null) {
-            $body['callBackUrl'] = $callBackUrl;
-        }
 
         // A quote moves no money and creates no task, so retrying is safe.
-        return $this->requireArray($this->request('POST', self::JOBS . '/jobs/quote', body: $body, retryable: true));
+        return $this->requireArray($this->request(
+            'POST',
+            self::JOBS . '/jobs/quote',
+            body: $body,
+            retryable: true,
+            pricing: true,
+            capability: 'run_models',
+        ));
     }
 
     /**
-     * Create an asynchronous generation task.
+     * The spend guard: decide whether a quote allows creating the task.
      *
-     * `POST /api/v1/jobs/createTask`. HTTP 202 means accepted, not finished;
-     * the response is `{taskId, state, estimatedCost, deadlineAt}` with `state`
-     * = `queued`. `estimatedCost` is the amount **held**, and the final charge
-     * is capped at it.
+     * Identical in every SparkRay SDK:
      *
-     * Always pass an `idempotencyKey`. Two things depend on it:
+     *  1. The quote is usable only when `amountUsd` (or, when that is absent or
+     *     empty, `amount`) parses as a decimal above zero. Missing, empty,
+     *     malformed, zero or negative means "no price":
+     *     {@see SparkRayQuoteUnusableError}, and no task may be created. A
+     *     missing amount is never read as zero.
+     *  2. The worst case is `max(amountUsd, maxAmountUsd)` when `maxAmountUsd`
+     *     parses, else `amountUsd`.
+     *  3. With a ceiling, a worst case above it raises
+     *     {@see SparkRayBudgetExceededError}.
      *
-     *  - the server deduplicates for 24 hours per API key, so a replay returns
-     *    the original task rather than creating and billing a second one;
-     *  - it is the only thing that makes this call safe for this client to
-     *    retry automatically. Without a key, a retry after a timeout can create
-     *    a second paid task, so `retryable` below is false and the error is
-     *    handed straight back.
+     * The returned {@see QuoteCheck::$expectedCost} is the quoted amount
+     * exactly as sent; pass it as `expectedCost` to {@see self::createTask()}
+     * so the server refuses (409) instead of reserving more. All comparisons
+     * use integer nano-dollars, never floats.
      *
-     * Reusing a key with different request semantics returns business code `409`,
-     * and a sibling API key replaying the key gets `409` without the original task
-     * ID. That is a different code from `40901`, which is only ever the price
-     * moving — see {@see SparkRayError::guidance()}, where the two call for
-     * opposite fixes.
+     * @param array<string,mixed> $quote      What {@see self::quote()} returned.
+     * @param string|int|null     $maxCostUsd Decimal USD ceiling, such as `'0.50'`.
+     */
+    public static function checkQuote(array $quote, string|int|null $maxCostUsd = null): QuoteCheck
+    {
+        $ceiling = $maxCostUsd === null ? null : self::positiveUsd($maxCostUsd, 'maxCostUsd');
+        $raw = $quote['amountUsd'] ?? null;
+        if ($raw === null || $raw === '') {
+            $raw = $quote['amount'] ?? null;
+        }
+        $amount = self::parseUsd($raw);
+        if ($amount === null) {
+            throw new SparkRayQuoteUnusableError(
+                sprintf('the quote carries no usable amount (%s); refusing to spend', (string) json_encode($raw)),
+                $quote,
+            );
+        }
+        if ($amount <= 0) {
+            throw new SparkRayQuoteUnusableError(
+                sprintf('the quoted amount %s is not above zero; refusing to spend', (string) json_encode($raw)),
+                $quote,
+            );
+        }
+        $worst = $amount;
+        $maxAmount = self::parseUsd($quote['maxAmountUsd'] ?? null);
+        if ($maxAmount !== null && $maxAmount > $worst) {
+            $worst = $maxAmount;
+        }
+        if ($ceiling !== null && $worst > $ceiling) {
+            throw new SparkRayBudgetExceededError(
+                sprintf(
+                    'the worst case of %s USD is above maxCostUsd %s USD; nothing was created',
+                    self::formatUsd($worst),
+                    self::formatUsd($ceiling),
+                ),
+                $quote,
+                self::formatUsd($worst),
+                self::formatUsd($ceiling),
+            );
+        }
+
+        return new QuoteCheck(
+            amountNanos: $amount,
+            worstCaseNanos: $worst,
+            expectedCost: is_string($raw) ? trim($raw) : self::formatUsd($amount),
+            maxCostNanos: $ceiling,
+            quote: $quote,
+        );
+    }
+
+    /**
+     * Quote, check, create and (by default) wait: the guarded paid run.
      *
-     * @param array<string,mixed> $input           Validated against the model's `inputSchema`.
-     *                                             Image fields take public HTTPS URLs, committed
-     *                                             `sparkray://f/fil_...` URIs, or Data URIs.
-     * @param string|null         $callBackUrl     Public HTTPS endpoint for terminal delivery.
-     *                                             `http://` is rejected: the delivery carries the
-     *                                             prompt and signed result links.
-     * @param string|null         $quoteId         From {@see self::quote()}.
-     * @param string|null         $expectedCost    Decimal USD string from the same quote.
-     * @param int|null            $retentionSeconds Shorten retention for this one task via
-     *                                             `X-SparkRay-Retention`. The effective value is
-     *                                             `min(header, account, platform)` — a request can
-     *                                             only shorten retention, never extend it — and it
-     *                                             is reported back in the task's `retention`.
-     * @param int|null            $waitSeconds     Hold the connection open for up to this many
-     *                                             seconds so the first poll is unnecessary.
-     *                                             **It does not guarantee a finished task.**
+     *  1. Quotes the exact request (free). A failed quote raises its own error
+     *     and a quote without a usable price raises
+     *     {@see SparkRayQuoteUnusableError}: either way nothing is created.
+     *  2. A worst case above `$maxCostUsd` raises {@see SparkRayBudgetExceededError}.
+     *  3. Creates the task with `expectedCost` = the quoted `amountUsd`. If the
+     *     price rose in between, {@see SparkRayPriceChangedError} is raised and
+     *     nothing is resubmitted.
+     *  4. With `$wait` (the default) returns the terminal record, raising
+     *     {@see SparkRayTaskFailedError} for `failed` / `expired` / `canceled`
+     *     and {@see SparkRayWaitTimeoutError} (with `taskId`) on timeout.
      *
-     * `$waitSeconds` changes the shape of what comes back, and that is the whole
-     * trap. Reaching a terminal state inside the budget returns the full task
-     * record; running out returns the ordinary accepted response. The two differ
-     * only in `state`, so branch on {@see self::isTerminal()} and never on the
-     * fact that the parameter was passed:
+     * There is no way to skip the price check: a price that cannot be verified
+     * never turns into a submitted task.
      *
-     *     $task = $client->createTask(..., waitSeconds: 30);
-     *     if (!SparkRayClient::isTerminal($task)) {
-     *         $task = $client->waitForTerminal($task['taskId']);
-     *     }
+     * @param array<string,mixed> $input
+     * @param string|int          $maxCostUsd Decimal USD ceiling for this one task, such as `'0.50'`.
      *
-     * Disconnecting stops the wait and nothing else: the task keeps running and
-     * is billed as usual.
+     * @return array<string,mixed>
+     */
+    public function run(
+        string $model,
+        array $input,
+        string|int $maxCostUsd,
+        ?string $idempotencyKey = null,
+        ?string $webhookUrl = null,
+        bool $wait = true,
+        ?float $timeoutSeconds = null,
+    ): array {
+        // Refuse a bad ceiling before any call is made.
+        self::positiveUsd($maxCostUsd, 'maxCostUsd');
+        $check = self::checkQuote($this->quote($model, $input), $maxCostUsd);
+        $created = $this->createTask(
+            model: $model,
+            input: $input,
+            idempotencyKey: $idempotencyKey,
+            webhookUrl: $webhookUrl,
+            expectedCost: $check->expectedCost,
+        );
+        if (!$wait) {
+            return $created;
+        }
+        $taskId = $created['taskId'] ?? null;
+        if (!is_string($taskId) || $taskId === '') {
+            throw new SparkRayError('the create response carried no taskId', status: 202);
+        }
+
+        return $this->waitForTerminal($taskId, timeoutSeconds: $timeoutSeconds, raiseOnFailure: true);
+    }
+
+    /* -- Tasks -------------------------------------------------------------- */
+
+    /**
+     * Create one asynchronous task. **Paid.**
+     *
+     * `POST /v1/tasks` → HTTP 202 with `{taskId, id, model, state,
+     * estimatedCost, createdAt}`. Accepted is not finished: wait with
+     * {@see self::waitForTerminal()}. `estimatedCost` is the amount reserved
+     * (held), not the final charge.
+     *
+     * An `Idempotency-Key` goes out on every create: `$idempotencyKey` when
+     * given, otherwise a fresh random one, and this client's own retries of
+     * the call reuse it. Keep it when you resend after an uncertain outcome
+     * (timeout, connection reset): the same key with the same request returns
+     * the original task instead of creating and billing a second one, while
+     * the same key with a different request answers 409
+     * ({@see SparkRayIdempotencyConflictError}). A changed request always needs
+     * a new key.
+     *
+     * Prefer {@see self::run()}, which quotes and checks the price first.
+     *
+     * @param array<string,mixed> $input        Model-specific parameters.
+     * @param string|null         $webhookUrl   Public HTTPS endpoint that receives `task.succeeded` /
+     *                                          `task.failed`; see {@see SparkRayWebhook}.
+     * @param string|null         $expectedCost Decimal USD string, normally the quote's `amountUsd`.
+     *                                          A higher reservation is refused with
+     *                                          {@see SparkRayPriceChangedError}; nothing is created.
+     * @param string|null         $callBackUrl  Older name for `$webhookUrl`.
      *
      * @return array<string,mixed>
      */
     public function createTask(
         string $model,
-        array $input,
+        array $input = [],
         ?string $idempotencyKey = null,
-        ?string $callBackUrl = null,
-        ?string $quoteId = null,
+        ?string $webhookUrl = null,
         ?string $expectedCost = null,
-        ?int $retentionSeconds = null,
-        ?int $waitSeconds = null,
+        ?string $callBackUrl = null,
     ): array {
         $body = ['model' => $this->requireIdentifier($model, 'model'), 'input' => self::jsonObject($input)];
-        if ($callBackUrl !== null) {
-            $body['callBackUrl'] = $callBackUrl;
-        }
-        if ($quoteId !== null) {
-            $body['quoteId'] = $quoteId;
-        }
         if ($expectedCost !== null) {
-            $body['expectedCost'] = $expectedCost;
+            self::positiveUsd($expectedCost, 'expectedCost');
+            $body['expectedCost'] = trim($expectedCost);
+        }
+        if ($webhookUrl !== null && $callBackUrl !== null && $webhookUrl !== $callBackUrl) {
+            throw new \InvalidArgumentException('pass webhookUrl or callBackUrl, not two different URLs');
+        }
+        $hook = $webhookUrl ?? $callBackUrl;
+        if ($hook !== null) {
+            $body['webhookUrl'] = $this->requireIdentifier($hook, 'webhookUrl');
         }
 
-        $headers = [];
-        if ($idempotencyKey !== null) {
-            // Contract: 1 to 128 characters, retained per account for 24 hours.
-            $key = $this->requireIdentifier($idempotencyKey, 'idempotencyKey');
-            if (strlen($key) > 128) {
-                throw new \InvalidArgumentException('idempotencyKey must be at most 128 characters');
-            }
-            $headers['Idempotency-Key'] = $key;
-        }
-        if ($retentionSeconds !== null) {
-            if ($retentionSeconds < 0) {
-                throw new \InvalidArgumentException('retentionSeconds must not be negative');
-            }
-            // No local ceiling: only the server knows the platform limit, and copying it into
-            // the client buries a constant that will expire. Anything over it is clamped
-            // server-side, and the effective value is read back from the task record's retention.
-            $headers['X-SparkRay-Retention'] = (string) $retentionSeconds;
-        }
-
-        $path = self::JOBS . '/jobs/createTask';
-        $timeoutSeconds = null;
-        if ($waitSeconds !== null) {
-            if ($waitSeconds < 0) {
-                throw new \InvalidArgumentException('waitSeconds must not be negative');
-            }
-            // Sent verbatim, with no local clamping. The server clamps anything over 60 down to
-            // 60 and ignores non-positive integers rather than rejecting them - the contract's
-            // reasoning being that a typo in an optimisation parameter should not fail a
-            // generation that would otherwise have succeeded. Copying the ceiling here would bury
-            // a constant that will expire: once it is relaxed, this would reject a value that
-            // already works. Only negatives are rejected, being an unambiguous caller error rather
-            // than a platform limit.
-            $path .= '?' . http_build_query(['wait' => $waitSeconds]);
-            // The local request timeout has to accommodate the server-side wait. Without this,
-            // the default 30-second request timeout cuts the call off locally while the server is
-            // still waiting - which looks like "wait does nothing" when the real cause is two
-            // timeouts colliding. Ten seconds of headroom covers task creation itself plus the
-            // round trip.
-            $timeoutSeconds = max($this->requestTimeoutSeconds, (float) $waitSeconds + 10.0);
-        }
-
-        return $this->requireArray($this->request(
+        return self::normalizeTask($this->request(
             'POST',
-            $path,
+            '/v1/tasks',
             body: $body,
-            headers: $headers,
-            // Only the idempotency key decides this. Neither the retention header nor wait makes
-            // a resend safe - and conversely, with a key present, resending after a wait timeout
-            // still returns the same task.
-            retryable: $idempotencyKey !== null,
-            timeoutSeconds: $timeoutSeconds,
+            headers: ['Idempotency-Key' => $this->idempotencyHeader($idempotencyKey)],
+            // Safe to retry: every attempt carries the same key, so the server returns the
+            // original task rather than creating a second one.
+            retryable: true,
+            pricing: true,
+            capability: 'run_models',
         ));
     }
 
     /**
-     * Read one task.
+     * Read one task: the `TaskRecord`.
      *
-     * `GET /api/v1/jobs/recordInfo?taskId=...`. Terminal and non-terminal states
-     * share one shape. A task belonging to another account or another API key is
-     * reported as 404, indistinguishable from one that never existed.
+     * `GET /v1/tasks/{taskId}`. `cost` is the reservation while `settled` is
+     * false and the final charge once it is true. `output` is present only
+     * while outputs are retained (see `contentState`); its shape is
+     * model-specific. `errorCode: review_pending` on a non-terminal task means
+     * the submission is being verified — see {@see self::isReviewPending()}.
+     *
+     * A key only sees the tasks it created itself: another key's task ID
+     * answers 404.
      *
      * @param float|null $timeoutSeconds Ceiling for this one call including its
-     *                                   automatic retries. Defaults to the
-     *                                   client's request timeout.
+     *                                   automatic retries.
      *
      * @return array<string,mixed>
      */
     public function getTask(string $taskId, ?float $timeoutSeconds = null): array
     {
-        $query = http_build_query(['taskId' => $this->requireIdentifier($taskId, 'taskId')]);
-
-        return $this->requireArray($this->request(
+        return self::normalizeTask($this->request(
             'GET',
-            self::JOBS . '/jobs/recordInfo?' . $query,
+            $this->taskPath($taskId),
             retryable: true,
             timeoutSeconds: $timeoutSeconds,
+            capability: 'read_tasks',
         ));
     }
 
     /**
-     * Poll until the task is terminal, or the local deadline elapses.
+     * Poll until the task is terminal, and return the record.
      *
-     * Backs off from two seconds by 1.5x with jitter, capped at ten seconds.
+     * Polls from two seconds, backing off by 1.5x with jitter to five seconds.
+     * Transient poll errors (network, 429, 5xx) are retried inside the same
+     * deadline; anything else is raised. A `succeeded` task whose assets are
+     * still `pending` keeps being polled.
      *
-     * Two behaviours worth knowing:
+     * The deadline is `$timeoutSeconds` when given; otherwise the task's own
+     * `deadlineAt` plus 60 seconds of grace, read from the first poll (ten
+     * minutes until a record with a readable `deadlineAt` arrives). Running out
+     * raises {@see SparkRayWaitTimeoutError} carrying the task ID: the task
+     * keeps running and is billed normally, so resume polling with that ID —
+     * never resubmit.
      *
-     *  - a `succeeded` task whose assets are still `pending` keeps being polled.
-     *    Returning it would hand the caller a result with no usable URL.
-     *  - the timeout throws {@see SparkRayTimeoutError}, which does **not** mean
-     *    the generation failed. The task is still running and still billable.
-     *    Persist the task ID and reconcile later, or use a webhook.
+     * `errorCode: review_pending` on a queued task is not a failure: polling
+     * simply continues.
      *
-     * `$timeoutSeconds` is the budget for the whole wait, and each poll is held
-     * inside what is left of it. Two rules follow, and both matter:
+     * For anything longer than a request-response cycle, prefer `webhookUrl`
+     * plus {@see SparkRayWebhook}: a PHP-FPM worker blocked on a video is a
+     * worker that is not serving traffic.
      *
-     *  - **one poll timing out is not this wait failing.** While budget remains,
-     *    polling continues. A single slow response must not end a ten-minute
-     *    wait on a task that is still running and still being billed.
-     *  - **the exception thrown when the budget really does run out carries the
-     *    task ID.** That identifier is the only way to reconcile the task
-     *    afterwards, so it must not be lost to a lower layer's timeout.
-     *
-     * A budget under {@see self::MIN_POLL_BUDGET_SECONDS} therefore throws
-     * without polling at all: a request given a near-zero deadline only
-     * produces a timeout from the request layer, which does not know the task
-     * ID. Use `getTask()` directly for a one-shot look at a task.
-     *
-     * For anything longer than a request-response cycle, prefer `callBackUrl`
-     * plus {@see SparkRayWebhook}: a PHP-FPM worker blocked on a video for four
-     * minutes is a worker that is not serving traffic.
-     *
-     * @param callable(array<string,mixed>):void|null $onUpdate Called with each poll result.
+     * @param callable(array<string,mixed>):void|null $onUpdate      Called with each poll result.
+     * @param bool                                    $raiseOnFailure Raise {@see SparkRayTaskFailedError}
+     *                                                               for `failed`, `expired` and
+     *                                                               `canceled` instead of returning them.
      *
      * @return array<string,mixed>
      */
@@ -1482,55 +1560,49 @@ final class SparkRayClient
         string $taskId,
         ?float $timeoutSeconds = null,
         ?callable $onUpdate = null,
+        bool $raiseOnFailure = false,
     ): array {
         $id = $this->requireIdentifier($taskId, 'taskId');
-        $budget = $timeoutSeconds ?? self::WAIT_TIMEOUT_SECONDS;
-        $deadline = $this->now() + $budget;
+        $deadline = $this->now() + ($timeoutSeconds ?? self::WAIT_TIMEOUT_SECONDS);
+        $deadlineFromRecord = $timeoutSeconds !== null;
         $interval = self::WAIT_INTERVAL_SECONDS;
 
-        while ($this->now() < $deadline) {
+        while (true) {
             $remaining = $deadline - $this->now();
-            // When the remaining budget cannot fund a meaningful request, break out and throw the
-            // timeout below - the one that carries the taskId. Without this floor the final lap
-            // would issue a request with a near-zero timeout, and that attempt is all but
-            // guaranteed to time out - throwing a plain "request timed out" with no taskId, losing
-            // the caller the task id at the exact moment they need it most.
+            // When the remaining budget cannot fund a meaningful request, stop and throw the
+            // timeout below - the one that carries the task ID. A request with a near-zero budget
+            // would only fail inside request(), which does not know which task it was polling.
             if ($remaining < self::MIN_POLL_BUDGET_SECONDS) {
                 break;
             }
 
             $task = null;
             try {
-                // Each attempt's timeout is clamped to the remaining budget. Without that, a
-                // 30-second request timeout plus two automatic retries can make
-                // waitForTerminal($id, 5.0) block for over ninety seconds before it throws.
-                $pollDeadline = $this->now() + min($this->requestTimeoutSeconds, $remaining);
+                // Each poll is clamped to the remaining budget, retries included.
                 $task = $this->getTask($id, min($this->requestTimeoutSeconds, $remaining));
             } catch (SparkRayTimeoutError) {
-                // One polling attempt timing out is not this wait failing: while budget remains,
-                // keep polling. Letting it propagate gets two things wrong at once - it loses the
-                // taskId (this timeout comes from request(), which does not know which task it is
-                // polling for), and it promotes one piece of network turbulence into the end of
-                // the whole wait. When the budget genuinely runs out, the floor at the top of the
-                // loop breaks out and throws the one below, which carries the taskId.
+                // One poll timing out is not this wait failing: while budget remains, poll again.
             } catch (SparkRayError $error) {
-                // request() hands back a retryable failure at once when its Retry-After is longer
-                // than the one poll had left. Within the client's own retry ceiling that is still
-                // just one poll that did not land - the same as a poll timing out - so wait as
-                // asked (inside this wait's budget) and poll again. Anything else - a longer
-                // Retry-After, retries used up, or a failure no retry can fix - is the caller's to
-                // see, as before.
-                if (!$error->isRetryable()
-                    || $error->retryAfterSeconds === null
-                    || $error->retryAfterSeconds > $this->maxRetryAfterSeconds
-                    || $error->retryAfterSeconds <= $pollDeadline - $this->now()) {
+                $transient = $error instanceof SparkRayTransportError || $error->isRetryable();
+                if (!$transient || ($error->retryAfterSeconds ?? 0.0) > $this->maxRetryAfterSeconds) {
                     throw $error;
                 }
-                $this->sleep(min($error->retryAfterSeconds, max(0.0, $deadline - $this->now())));
+                // request() already spent its own retries, or handed back a Retry-After longer than
+                // the one poll had left. Inside this wait that is still one poll that did not land:
+                // wait as asked (within the budget) and poll again.
+                $pause = $error->retryAfterSeconds ?? $this->jitter($interval);
+                $this->sleep(min($pause, max(0.0, $deadline - $this->now())));
                 continue;
             }
 
             if ($task !== null) {
+                if (!$deadlineFromRecord) {
+                    $recordDeadline = self::parseTime($task['deadlineAt'] ?? null);
+                    if ($recordDeadline !== null) {
+                        $deadline = $recordDeadline + self::WAIT_GRACE_SECONDS;
+                        $deadlineFromRecord = true;
+                    }
+                }
                 if ($onUpdate !== null) {
                     $onUpdate($task);
                 }
@@ -1540,113 +1612,117 @@ final class SparkRayClient
                 if ($state === null) {
                     // An unknown state is not treated as terminal: calling it finished would
                     // silently discard a task that is still running.
-                    throw new SparkRayError(sprintf('unknown task state "%s"', $raw), status: 200, businessCode: 200);
+                    throw new SparkRayError(sprintf('unknown task state "%s"', $raw), status: 200);
                 }
                 if ($state->isTerminal() && !self::hasPendingAssets($task)) {
+                    if ($raiseOnFailure && $state !== TaskState::Succeeded) {
+                        throw new SparkRayTaskFailedError($task);
+                    }
+
                     return $task;
                 }
             }
 
-            $delay = min($this->jitter($interval), max(0.0, $deadline - $this->now()));
+            $delay = min($this->jitter($interval), self::MAX_WAIT_INTERVAL_SECONDS, max(0.0, $deadline - $this->now()));
             if ($delay > 0) {
                 $this->sleep($delay);
             }
             $interval = min($interval * 1.5, self::MAX_WAIT_INTERVAL_SECONDS);
         }
 
-        throw new SparkRayTimeoutError(
+        throw new SparkRayWaitTimeoutError(
             sprintf(
-                'task %s did not reach a terminal state within the local %.0fs deadline; '
-                . 'its remote state is unknown and it may still be running',
+                'task %s did not reach a terminal state before the local deadline; its remote state is '
+                . 'unknown and it may still be running (and billed). Resume polling with this task ID; '
+                . 'never resubmit.',
                 $id,
-                $budget,
             ),
             taskId: $id,
         );
     }
 
     /**
-     * Create a new task from a failed or expired one.
+     * Whether the submission is still being verified: `errorCode:
+     * review_pending` on a task that is not terminal.
      *
-     * `POST /api/v1/jobs/retry`. The source task is never modified; schema,
-     * price, permissions, balance and availability are all evaluated again, so
-     * this can cost a different amount than the original did — and it is a new
-     * charge, not a free redo.
+     * The task exists. Keep the ID and keep polling; never resubmit. It is not
+     * a failure.
      *
-     * The optional `Idempotency-Key` is scoped to the source task and the retry
-     * action, and, as in {@see self::createTask()}, is what makes automatic
-     * retry of this call safe.
-     *
-     * @return array<string,mixed> `CreateTaskResponse` plus `sourceTaskId`.
+     * @param array<string,mixed> $task
      */
-    public function retryTask(string $taskId, ?string $idempotencyKey = null): array
+    public static function isReviewPending(array $task): bool
     {
-        $headers = [];
-        if ($idempotencyKey !== null) {
-            $headers['Idempotency-Key'] = $this->requireIdentifier($idempotencyKey, 'idempotencyKey');
+        return ($task['errorCode'] ?? null) === 'review_pending' && !self::isTerminal($task);
+    }
+
+    /**
+     * Create a NEW paid task from a task's retained request. **Paid.**
+     *
+     * `POST /api/v1/jobs/retry` → `{taskId, sourceTaskId, state,
+     * estimatedCost}`. The source task is never modified; price, permissions
+     * and balance are evaluated again. As with {@see self::createTask()}, an
+     * `Idempotency-Key` is always sent (generated when omitted) and reused for
+     * this call's own retries. `$expectedCost`, when given, must be a positive
+     * decimal; a higher reservation is refused with
+     * {@see SparkRayPriceChangedError}.
+     *
+     * 409 with reason `RETRY_UNAVAILABLE` (being verified, purged, never
+     * accepted) or `RETRY_IN_BATCH` is a {@see SparkRayConflictError}.
+     *
+     * @return array<string,mixed>
+     */
+    public function retryTask(string $taskId, ?string $idempotencyKey = null, ?string $expectedCost = null): array
+    {
+        $body = ['taskId' => $this->requireIdentifier($taskId, 'taskId')];
+        if ($expectedCost !== null) {
+            self::positiveUsd($expectedCost, 'expectedCost');
+            $body['expectedCost'] = trim($expectedCost);
         }
 
-        return $this->requireArray($this->request(
+        return self::normalizeTask($this->request(
             'POST',
             self::JOBS . '/jobs/retry',
-            body: ['taskId' => $this->requireIdentifier($taskId, 'taskId')],
-            headers: $headers,
-            retryable: $idempotencyKey !== null,
+            body: $body,
+            headers: ['Idempotency-Key' => $this->idempotencyHeader($idempotencyKey)],
+            retryable: true,
+            pricing: true,
+            capability: 'run_models',
         ));
     }
 
     /**
-     * Destroy a finished task's stored content.
+     * Permanently remove a settled task's inputs and outputs.
      *
-     * `POST /api/v1/jobs/purge`. Removes the generated media, the result payload
-     * and the stored request text including the prompt.
+     * `DELETE /v1/tasks/{taskId}/content` → `{taskId, contentState: "purged",
+     * contentRemovedBy, purgedAt, billingRetained: true, mediaDeletionPending}`.
+     * **Billing records stay.** Idempotent, so it is retried like a read.
+     * Needs the key's `purge_tasks` permission.
      *
-     * **The billing record is not touched.** The ledger, the charged amount, the
-     * model, the state, the timestamps and the request_id all survive, and the
-     * response repeats that as `billingRetained: true`. What is destroyed is the
-     * content, not the spend.
-     *
-     * Two details that shape the calling code:
-     *
-     *  - this endpoint does **not** read `Idempotency-Key`. The `taskId` is the
-     *    idempotency key, so a repeat returns 200 with the original `purgedAt`
-     *    and a retry after a timeout is always safe — which is why this call is
-     *    marked retryable without any key.
-     *  - a queued or running task returns 400. An accepted generation cannot be
-     *    stopped; wait for a terminal state, then purge.
-     *
-     * `mediaDeletionPending` may be true while `contentState` is already
-     * `purged`: the objects are swept in the background within about a minute.
+     * This is not a cancel — there is no cancel endpoint. A task that is
+     * queued, running, being verified or not yet settled answers 409.
      *
      * @return array<string,mixed>
      */
     public function purgeTask(string $taskId): array
     {
         return $this->requireArray($this->request(
-            'POST',
-            self::JOBS . '/jobs/purge',
-            body: ['taskId' => $this->requireIdentifier($taskId, 'taskId')],
+            'DELETE',
+            $this->taskPath($taskId) . '/content',
             retryable: true,
+            capability: 'purge_tasks',
         ));
     }
 
     /* -- Account and history ----------------------------------------------- */
 
     /**
-     * This API key's net balance, funding sources and held funds.
+     * This API key's balance in USD.
      *
-     * `GET /api/v1/chat/credit`. Returns `{available, held, total}` plus an
-     * optional `funding` overview, all as decimal USD **strings** — compare them
-     * with {@see self::compareUsd()}, never by casting to float.
-     *
-     * `held` is money reserved by tasks that have not settled yet. It is not
-     * spent and not available, which is why `available` and `total` differ, and
-     * why a balance that looks unchanged after a submission is not evidence that
-     * nothing was reserved.
-     *
-     * Unused promotional credit is separate from wallet funds and may be scoped
-     * to particular models, so a non-zero `available` does not by itself promise
-     * that any given request can be paid for.
+     * `GET /api/v1/chat/credit` → `{balance, available, held, currency: "USD"}`,
+     * all decimal USD **strings** (`balance` equals `available`). Compare them
+     * with {@see self::compareUsd()}, never by casting to float. `held` is
+     * money reserved by tasks that have not settled yet. Needs the key's
+     * `read_balance` permission.
      *
      * @return array<string,mixed>
      */
@@ -1656,135 +1732,137 @@ final class SparkRayClient
     }
 
     /**
-     * Settled spend and call counts for this API key over `[from, to)`.
+     * Spend and call counts for this API key.
      *
-     * `GET /api/v1/usage?from&to`. Dates are UTC calendar days forming a
-     * half-open interval of at most 92 days; `to` defaults to tomorrow in UTC
-     * and an omitted `from` to seven days before `to`.
-     *
-     * **For reconciliation, not for progress.** This endpoint has its own
-     * account-wide budget of 30 requests per minute shared by every key, and
-     * that limiter fails closed — polling it can lock every key on the account
-     * out of its own reporting. Follow a task with {@see self::getTask()}.
-     *
-     * Two things the numbers do not say. Spend sums only **settled** charges,
-     * never pending holds, so a figure read today can still move when a task
-     * settles late. And the scope is this API key alone: other keys on the same
-     * account, and generations started in the web console, are not counted.
+     * `GET /api/v1/usage` → `{from, to, timeZone: "UTC", totalCalls,
+     * totalSpend, pendingCalls, heldUsd, days, models, origins, keys}`. `from`
+     * and `to` are UTC dates, both inclusive; the server defaults to the last
+     * 30 days. Needs the key's `read_usage` permission.
      *
      * @param string|null $from Inclusive UTC date, `YYYY-MM-DD`.
-     * @param string|null $to   Exclusive UTC date, `YYYY-MM-DD`.
+     * @param string|null $to   Inclusive UTC date, `YYYY-MM-DD`.
      *
      * @return array<string,mixed>
      */
-    public function getUsage(?string $from = null, ?string $to = null): array
-    {
+    public function getUsage(
+        ?string $from = null,
+        ?string $to = null,
+        ?string $model = null,
+        ?string $state = null,
+        ?string $origin = null,
+    ): array {
         $suffix = self::queryString([
             'from' => self::requireDate($from, 'from'),
             'to' => self::requireDate($to, 'to'),
+            'model' => $model,
+            'state' => $state,
+            'origin' => $origin,
         ]);
 
         return $this->requireArray($this->request('GET', self::JOBS . '/usage' . $suffix, retryable: true, capability: 'read_usage'));
     }
 
     /**
-     * One page of this API key's task history, newest first.
+     * One page of this key's tasks, newest first.
      *
-     * `GET /api/v1/jobs`. Returns `{items, hasMore, nextCursor}`; `nextCursor`
-     * is present only while `hasMore` is true. Metadata only — no input, no
-     * output, no signed media URL. Use {@see self::getTask()} for a result.
+     * `GET /v1/tasks` → `{object: "list", data, has_more, next_cursor}`;
+     * `next_cursor` is `""` on the last page. {@see self::iterTasks()} walks
+     * every page.
      *
-     * Scope is this API key: tasks from sibling keys, and generations started in
-     * the web console, are not listed.
-     *
-     * **Keep every filter identical while paginating and change only the
-     * cursor.** Pages read live state rather than a frozen snapshot, so a task
-     * can move between states mid-walk. {@see self::iterTasks()} does this for
-     * you and is the safer way to consume more than one page.
-     *
-     * @param string|null $from   Inclusive UTC date, `YYYY-MM-DD`.
-     * @param string|null $to     Exclusive UTC date, `YYYY-MM-DD`.
-     * @param string|null $state  queued, running, succeeded, failed, canceled, expired.
-     * @param string|null $model  Exact catalog identifier or a declared alias.
-     * @param int|null    $limit  Page size. Only a non-positive value is refused here;
-     *                            the ceiling belongs to the server.
-     * @param string|null $cursor The previous page's `nextCursor`, passed through
-     *                            unchanged. It is opaque; never build one.
+     * @param string|null              $from   Inclusive bound: RFC 3339 or `YYYY-MM-DD` (UTC).
+     * @param string|null              $to     Exclusive bound, same forms.
+     * @param string|list<string>|null $state  One state or several (sent comma-separated).
+     * @param string|list<string>|null $model  One model ID or several (sent as repeated parameters).
+     * @param int|null                 $limit  Page size, 1 to 100; the server defaults to 50.
+     * @param string|null              $cursor The previous page's `next_cursor`, unchanged.
+     * @param string|null              $id     Exactly this task ID.
+     * @param string|null              $q      Exactly this task or request ID.
      *
      * @return array<string,mixed>
      */
     public function listTasks(
         ?string $from = null,
         ?string $to = null,
-        ?string $state = null,
-        ?string $model = null,
+        string|array|null $state = null,
+        string|array|null $model = null,
         ?int $limit = null,
         ?string $cursor = null,
+        ?string $id = null,
+        ?string $q = null,
     ): array {
-        if ($limit !== null && $limit < 1) {
-            throw new \InvalidArgumentException('limit must be a positive integer');
+        $query = self::taskListQuery($from, $to, $state, $model, $limit, $id, $q);
+        $query['cursor'] = $cursor;
+        $page = $this->requireArray($this->request(
+            'GET',
+            '/v1/tasks' . self::queryString($query),
+            retryable: true,
+            capability: 'read_tasks',
+        ));
+        $items = [];
+        foreach (is_array($page['data'] ?? null) ? $page['data'] : [] as $item) {
+            if (is_array($item)) {
+                $items[] = self::normalizeTask($item);
+            }
         }
-        // No local ceiling, the same stance as X-SparkRay-Retention: the day the platform relaxes
-        // this from 100 to 200, a local check would reject a value that already works, and that
-        // failure emits no signal at all - the user sees the SDK refuse while the server plainly
-        // accepts it.
-        $suffix = self::queryString([
-            'from' => self::requireDate($from, 'from'),
-            'to' => self::requireDate($to, 'to'),
-            'state' => $state,
-            'model' => $model,
-            'limit' => $limit,
-            'cursor' => $cursor,
-        ]);
+        $page['data'] = $items;
 
-        return $this->requireArray($this->request('GET', self::JOBS . '/jobs' . $suffix, retryable: true));
+        return $page;
     }
 
     /**
-     * Walk every page of {@see self::listTasks()}, yielding one task at a time.
+     * Every matching task, following `next_cursor` page by page.
      *
      * Every filter is repeated unchanged on each request and only the cursor
-     * moves, which is what the contract requires: changing a filter mid-walk
-     * makes the cursor meaningless.
+     * moves. The walk stops when `has_more` is false **or** `next_cursor` is
+     * empty, and a cursor the server repeats is refused rather than looped on.
+     * The arguments are checked when this is called, not when iteration
+     * starts.
      *
-     * The walk stops when `hasMore` is false **or** `nextCursor` is missing or
-     * empty. Both are checked on purpose. Trusting `hasMore` alone means that a
-     * server sending `hasMore: true` with no usable cursor turns into an endless
-     * loop of paid API calls that, from the outside, looks like the program
-     * simply hanging.
+     * @param string|list<string>|null $state
+     * @param string|list<string>|null $model
      *
      * @return \Generator<int, array<string,mixed>>
      */
     public function iterTasks(
         ?string $from = null,
         ?string $to = null,
-        ?string $state = null,
-        ?string $model = null,
+        string|array|null $state = null,
+        string|array|null $model = null,
         ?int $limit = null,
+        ?string $id = null,
+        ?string $q = null,
+        ?string $cursor = null,
     ): \Generator {
-        $cursor = null;
-        while (true) {
-            $page = $this->listTasks(
-                from: $from,
-                to: $to,
-                state: $state,
-                model: $model,
-                limit: $limit,
-                cursor: $cursor,
-            );
+        // Validate now; the generator below starts sending only when iterated.
+        self::taskListQuery($from, $to, $state, $model, $limit, $id, $q);
 
-            foreach ($page['items'] ?? [] as $task) {
-                if (is_array($task)) {
+        return (function () use ($from, $to, $state, $model, $limit, $id, $q, $cursor): \Generator {
+            $seen = [];
+            $next = $cursor;
+            while (true) {
+                $page = $this->listTasks(
+                    from: $from,
+                    to: $to,
+                    state: $state,
+                    model: $model,
+                    limit: $limit,
+                    cursor: $next,
+                    id: $id,
+                    q: $q,
+                );
+                foreach ($page['data'] as $task) {
                     yield $task;
                 }
+                $next = $page['next_cursor'] ?? null;
+                if (($page['has_more'] ?? false) !== true || !is_string($next) || $next === '') {
+                    return;
+                }
+                if (isset($seen[$next])) {
+                    throw new SparkRayError('the task listing returned a cursor it had already returned', status: 200);
+                }
+                $seen[$next] = true;
             }
-
-            $next = $page['nextCursor'] ?? null;
-            if (($page['hasMore'] ?? false) !== true || !is_string($next) || $next === '') {
-                return;
-            }
-            $cursor = $next;
-        }
+        })();
     }
 
     /* -- The three upload steps -------------------------------------------- */
@@ -1991,11 +2069,9 @@ final class SparkRayClient
     /**
      * Whether this task has reached a state it will never leave.
      *
-     * The judgement to branch on after {@see self::createTask()} with
-     * `waitSeconds`: what comes back is **either** the finished record or the
-     * ordinary accepted response, and the two differ only in `state`. Assuming
-     * the former because the parameter was passed carries a still-running task
-     * silently into code written for a finished one.
+     * Terminal states are `succeeded`, `failed`, `expired` and `canceled`.
+     * Terminal and "files downloadable" are separate facts: check `output` and
+     * `contentState` (`present` or `purged`) as well.
      *
      * An unknown state reads as false. A state this client has never heard of is
      * not one it can call final, and treating it as terminal would drop a task
@@ -2121,6 +2197,179 @@ final class SparkRayClient
     public static function idempotencyKey(string $prefix = 'sparkray'): string
     {
         return $prefix . '-' . bin2hex(random_bytes(16));
+    }
+
+    /**
+     * A USD amount as integer nano-dollars (9 fractional digits), or null when
+     * it is missing or not an exact decimal.
+     *
+     * Accepts decimal strings (what the API sends, such as `"0.050000000"`) and
+     * integers. Floats are refused — a binary float is not a price — as are
+     * booleans, empty strings, exponents, more than nine significant
+     * fractional digits and amounts of a billion dollars or more. Pure string
+     * and integer arithmetic; no bcmath or gmp needed.
+     */
+    public static function parseUsd(mixed $value): ?int
+    {
+        if (is_int($value)) {
+            $limit = intdiv(PHP_INT_MAX, 1_000_000_000);
+            if ($value > $limit || $value < -$limit) {
+                return null;
+            }
+
+            return $value * 1_000_000_000;
+        }
+        if (!is_string($value)) {
+            return null;
+        }
+        if (preg_match('/^([+-]?)(\d{1,9})(?:\.(\d{1,30}))?$/', trim($value), $match) !== 1) {
+            return null;
+        }
+        $fraction = $match[3] ?? '';
+        if (strlen($fraction) > 9) {
+            if (trim(substr($fraction, 9), '0') !== '') {
+                return null;
+            }
+            $fraction = substr($fraction, 0, 9);
+        }
+        $nanos = (int) $match[2] * 1_000_000_000 + (int) str_pad($fraction, 9, '0');
+
+        return $match[1] === '-' ? -$nanos : $nanos;
+    }
+
+    /** Nano-dollars back to a decimal USD string with nine fractional digits, such as `"0.050000000"`. */
+    public static function formatUsd(int $nanos): string
+    {
+        $sign = $nanos < 0 ? '-' : '';
+        $absolute = abs($nanos);
+
+        return sprintf('%s%d.%09d', $sign, intdiv($absolute, 1_000_000_000), $absolute % 1_000_000_000);
+    }
+
+    /** A caller-supplied amount that must be a positive decimal, in nano-dollars. */
+    private static function positiveUsd(string|int $value, string $label): int
+    {
+        $nanos = self::parseUsd($value);
+        if ($nanos === null || $nanos <= 0) {
+            throw new \InvalidArgumentException(sprintf(
+                '%s must be a positive decimal USD amount such as "0.50", not %s',
+                $label,
+                (string) json_encode($value),
+            ));
+        }
+
+        return $nanos;
+    }
+
+    /**
+     * A task response as an array with a top-level `taskId`. `POST /v1/tasks`
+     * also sends `id`; either one fills the other's absence.
+     *
+     * @return array<string,mixed>
+     */
+    private static function normalizeTask(mixed $record): array
+    {
+        if (!is_array($record)) {
+            throw new SparkRayError('the response data was not an object', status: 200);
+        }
+        if (!is_string($record['taskId'] ?? null) && is_string($record['id'] ?? null)) {
+            $record['taskId'] = $record['id'];
+        }
+
+        return $record;
+    }
+
+    private function taskPath(string $taskId): string
+    {
+        return '/v1/tasks/' . rawurlencode($this->requireIdentifier($taskId, 'taskId'));
+    }
+
+    /** The caller's key, checked, or a fresh one for this logical create. */
+    private function idempotencyHeader(?string $idempotencyKey): string
+    {
+        if ($idempotencyKey === null) {
+            return self::idempotencyKey();
+        }
+        $key = $this->requireIdentifier($idempotencyKey, 'idempotencyKey');
+        if (strlen($key) > self::MAX_IDEMPOTENCY_KEY_LENGTH) {
+            throw new \InvalidArgumentException(sprintf(
+                'idempotencyKey must be at most %d characters',
+                self::MAX_IDEMPOTENCY_KEY_LENGTH,
+            ));
+        }
+
+        return $key;
+    }
+
+    /**
+     * The filters of a task listing, checked before anything is sent.
+     *
+     * @param string|list<string>|null $state
+     * @param string|list<string>|null $model
+     *
+     * @return array<string,string|int|list<string>|null>
+     */
+    private static function taskListQuery(
+        ?string $from,
+        ?string $to,
+        string|array|null $state,
+        string|array|null $model,
+        ?int $limit,
+        ?string $id,
+        ?string $q,
+    ): array {
+        // Only a non-positive limit is refused here; the upper bound belongs to the server.
+        if ($limit !== null && $limit < 1) {
+            throw new \InvalidArgumentException('limit must be a positive integer');
+        }
+        $states = self::manyValues($state, 'state');
+
+        return [
+            'from' => self::requireDateOrTime($from, 'from'),
+            'to' => self::requireDateOrTime($to, 'to'),
+            'state' => $states === null ? null : implode(',', $states),
+            'model' => self::manyValues($model, 'model'),
+            'limit' => $limit,
+            'id' => $id,
+            'q' => $q,
+        ];
+    }
+
+    /**
+     * Null, one non-blank string, or a list of them; an empty list is null.
+     *
+     * @param string|list<string>|null $value
+     *
+     * @return list<string>|null
+     */
+    private static function manyValues(string|array|null $value, string $label): ?array
+    {
+        if ($value === null) {
+            return null;
+        }
+        $values = [];
+        foreach (is_array($value) ? $value : [$value] as $item) {
+            if (!is_string($item) || trim($item) === '') {
+                throw new \InvalidArgumentException(sprintf(
+                    '%s must be a non-empty string or a list of them; pass null to leave it unset',
+                    $label,
+                ));
+            }
+            $values[] = trim($item);
+        }
+
+        return $values === [] ? null : $values;
+    }
+
+    /** A Unix timestamp from an RFC 3339 string, or null. */
+    private static function parseTime(mixed $value): ?float
+    {
+        if (!is_string($value) || trim($value) === '') {
+            return null;
+        }
+        $timestamp = strtotime($value);
+
+        return $timestamp === false ? null : (float) $timestamp;
     }
 
     /**
@@ -2621,26 +2870,50 @@ final class SparkRayClient
      *    a caller who computed a filter and got nothing back would receive the
      *    unfiltered list and have no way to tell.
      *
-     * @param array<string,string|int|null> $values
+     * A list value goes out as a repeated parameter (`model=a&model=b`), not in
+     * PHP's `model[0]=` form, which the API does not read.
+     *
+     * @param array<string,string|int|list<string>|null> $values
      */
     private static function queryString(array $values): string
     {
-        $present = [];
+        $parts = [];
         foreach ($values as $name => $value) {
             if ($value === null) {
                 continue;
             }
-            $text = is_int($value) ? (string) $value : trim($value);
-            if ($text === '') {
-                throw new \InvalidArgumentException(sprintf(
-                    '%s was given an empty value; pass null to leave it unset',
-                    $name,
-                ));
+            foreach (is_array($value) ? $value : [$value] as $item) {
+                $text = is_int($item) ? (string) $item : trim((string) $item);
+                if ($text === '') {
+                    throw new \InvalidArgumentException(sprintf(
+                        '%s was given an empty value; pass null to leave it unset',
+                        $name,
+                    ));
+                }
+                $parts[] = rawurlencode((string) $name) . '=' . rawurlencode($text);
             }
-            $present[$name] = $text;
         }
 
-        return $present === [] ? '' : '?' . http_build_query($present);
+        return $parts === [] ? '' : '?' . implode('&', $parts);
+    }
+
+    /** A task-listing bound: `YYYY-MM-DD` or an RFC 3339 timestamp, both read as UTC. */
+    private static function requireDateOrTime(?string $value, string $label): ?string
+    {
+        if ($value === null) {
+            return null;
+        }
+        $trimmed = trim($value);
+        $rfc3339 = '/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i';
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $trimmed) !== 1 && preg_match($rfc3339, $trimmed) !== 1) {
+            throw new \InvalidArgumentException(sprintf(
+                '%s must be YYYY-MM-DD or an RFC 3339 timestamp, not "%s"',
+                $label,
+                $value,
+            ));
+        }
+
+        return $trimmed;
     }
 
     /**

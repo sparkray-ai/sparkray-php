@@ -10,7 +10,8 @@ use SparkRay\AssetSource;
 use SparkRay\CurlTransport;
 use SparkRay\HttpResponse;
 use SparkRay\SparkRayError;
-use SparkRay\SparkRayAssetCharacters;
+use SparkRay\SparkRayPriceChangedError;
+use SparkRay\SparkRayWaitTimeoutError;
 use SparkRay\SparkRayAssets;
 use SparkRay\SparkRayClient;
 use SparkRay\SparkRayTimeoutError;
@@ -137,9 +138,13 @@ echo "catalogue\n";
 $t = new FakeTransport([envelope(['model' => 'x/y/text-to-image'])]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $client->getModel('family/1.0/text-to-image');
-check('model slug is URL-encoded into one segment',
-    $t->calls[0]['url'] === 'https://api.sparkray.ai/api/v1/models/family%2F1.0%2Ftext-to-image',
+check('a model ID is sent as path segments, each encoded on its own',
+    $t->calls[0]['url'] === 'https://api.sparkray.ai/api/v1/models/family/1.0/text-to-image',
     $t->calls[0]['url']);
+$t = new FakeTransport([envelope(['model' => 'x'])]);
+(new SparkRayClient(transport: $t, sleeper: $noSleep))->getModel('a b/c?d');
+check('each model ID segment is percent-encoded',
+    $t->calls[0]['url'] === 'https://api.sparkray.ai/api/v1/models/a%20b/c%3Fd', $t->calls[0]['url']);
 
 $t = new FakeTransport([envelope(['total' => 1, 'items' => []])]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
@@ -153,43 +158,67 @@ check('query params encoded',
 
 /* -- 3. Quotes ------------------------------------------------------- */
 echo "quotes\n";
-$quoteData = ['quoteId' => 'q_1', 'model' => 'm', 'estimatedCost' => '0.043200000',
-    'maxCharge' => '0.043200000', 'currency' => 'USD', 'quantity' => '1', 'unit' => 'image',
-    'expiresAt' => '2026-09-20T00:05:00Z'];
+// Shaped like the contract's TaskQuoteResponse: amounts and quantity are decimal strings, and there
+// is no quote ID, no locked price and no expiry.
+$quoteData = ['serverTime' => '2026-12-12T10:00:00Z', 'model' => 'm', 'amountUsd' => '0.043200000', 'amount' => '0.043200000',
+    'currency' => 'USD', 'unit' => 'image', 'quantity' => '1', 'priceType' => 'estimate'];
 $t = new FakeTransport([envelope($quoteData)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $quote = $client->quote('m', ['prompt' => 'p']);
-check('quote returns data unwrapped', $quote['quoteId'] === 'q_1' && $quote['estimatedCost'] === '0.043200000');
-check('quote posts to /jobs/quote', $t->calls[0]['url'] === 'https://api.sparkray.ai/api/v1/jobs/quote' && $t->calls[0]['method'] === 'POST');
+check('quote returns data unwrapped', $quote['amountUsd'] === '0.043200000' && $quote['priceType'] === 'estimate');
+check('quote posts to /api/v1/jobs/quote', $t->calls[0]['url'] === 'https://api.sparkray.ai/api/v1/jobs/quote' && $t->calls[0]['method'] === 'POST');
+check('quote sends exactly model and input', json_decode($t->calls[0]['body'], true) === ['model' => 'm', 'input' => ['prompt' => 'p']]);
+check('quote sends no Idempotency-Key', !isset($t->calls[0]['headers']['Idempotency-Key']));
 
 /* -- 4. Task creation ------------------------------------------------ */
 echo "task creation\n";
-$created = ['taskId' => 'task_1', 'state' => 'queued', 'estimatedCost' => '0.0432', 'deadlineAt' => '2026-09-20T01:00:00Z'];
-$t = new FakeTransport([envelope($created, status: 202)]);
+/** A `/v1/*` success: a bare JSON object, no envelope. */
+function bareJson(array $body, int $status = 200): HttpResponse
+{
+    return new HttpResponse($status, ['x-sparkray-request-id' => 'req_bare'], json_encode($body, JSON_THROW_ON_ERROR));
+}
+$created = ['taskId' => 'sr_1', 'id' => 'sr_1', 'model' => 'm', 'state' => 'queued', 'estimatedCost' => '0.043200000',
+    'createdAt' => '2026-12-12T10:00:00Z'];
+$t = new FakeTransport([bareJson($created, 202)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $task = $client->createTask(model: 'm', input: ['prompt' => 'p'], idempotencyKey: 'k-1',
-    quoteId: 'q_1', expectedCost: '0.0432', retentionSeconds: 3600, callBackUrl: 'https://example.com/hook');
-check('HTTP 202 accepted as success', $task['taskId'] === 'task_1');
+    expectedCost: '0.043200000', webhookUrl: 'https://example.com/hook');
+check('HTTP 202 with a top-level taskId is success', $task['taskId'] === 'sr_1');
+check('createTask posts to /v1/tasks', $t->calls[0]['method'] === 'POST' && $t->calls[0]['url'] === 'https://api.sparkray.ai/v1/tasks',
+    $t->calls[0]['url']);
 $sent = json_decode($t->calls[0]['body'], true);
-check('body carries model/input/quoteId/expectedCost/callBackUrl',
-    $sent['model'] === 'm' && $sent['input'] === ['prompt' => 'p']
-    && $sent['quoteId'] === 'q_1' && $sent['expectedCost'] === '0.0432'
-    && $sent['callBackUrl'] === 'https://example.com/hook');
+check('body carries model/input/expectedCost/webhookUrl and nothing else',
+    $sent === ['model' => 'm', 'input' => ['prompt' => 'p'], 'expectedCost' => '0.043200000', 'webhookUrl' => 'https://example.com/hook'],
+    (string) $t->calls[0]['body']);
 check('Idempotency-Key header sent', ($t->calls[0]['headers']['Idempotency-Key'] ?? '') === 'k-1');
-check('X-SparkRay-Retention header sent', ($t->calls[0]['headers']['X-SparkRay-Retention'] ?? '') === '3600');
+check('no retention header and no wait parameter any more',
+    !isset($t->calls[0]['headers']['X-SparkRay-Retention']) && !str_contains($t->calls[0]['url'], 'wait='));
+$t = new FakeTransport([bareJson(['id' => 'sr_2', 'state' => 'queued', 'estimatedCost' => '0.1'], 202)]);
+$task = (new SparkRayClient(transport: $t, sleeper: $noSleep))->createTask(model: 'm', callBackUrl: 'https://example.com/old');
+check('taskId is filled from id when only id is present', $task['taskId'] === 'sr_2');
+check('callBackUrl is sent as webhookUrl', json_decode($t->calls[0]['body'], true)['webhookUrl'] === 'https://example.com/old');
+$generated = $t->calls[0]['headers']['Idempotency-Key'] ?? '';
+check('a create without a key still sends a generated Idempotency-Key', str_starts_with($generated, 'sparkray-') && strlen($generated) > 20, $generated);
 
 // An empty input must encode as {} rather than [].
-$t = new FakeTransport([envelope($created, status: 202)]);
+$t = new FakeTransport([bareJson($created, 202)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $client->createTask(model: 'm', input: [], idempotencyKey: 'k-2');
 check('empty input encodes as {} not []', str_contains($t->calls[0]['body'], '"input":{}'), $t->calls[0]['body']);
 
-// An over-long idempotency key.
-try {
-    (new SparkRayClient(transport: new FakeTransport([]), sleeper: $noSleep))
-        ->createTask(model: 'm', input: ['a' => 1], idempotencyKey: str_repeat('x', 129));
-    check('idempotencyKey >128 rejected locally', false);
-} catch (InvalidArgumentException $e) { check('idempotencyKey >128 rejected locally', true); }
+foreach ([
+    'an idempotencyKey over 255 characters' => static fn (SparkRayClient $c) => $c->createTask(model: 'm', idempotencyKey: str_repeat('x', 256)),
+    'an expectedCost of zero' => static fn (SparkRayClient $c) => $c->createTask(model: 'm', expectedCost: '0'),
+    'a malformed expectedCost' => static fn (SparkRayClient $c) => $c->createTask(model: 'm', expectedCost: '1e-3'),
+    'two different webhook URLs' => static fn (SparkRayClient $c) => $c->createTask(model: 'm', webhookUrl: 'https://a.example.com', callBackUrl: 'https://b.example.com'),
+] as $label => $call) {
+    $t = new FakeTransport([]);
+    try { $call(new SparkRayClient(transport: $t, sleeper: $noSleep)); check("createTask refuses $label locally", false); }
+    catch (InvalidArgumentException) { check("createTask refuses $label locally", $t->calls === []); }
+}
+$t = new FakeTransport([bareJson($created, 202)]);
+(new SparkRayClient(transport: $t, sleeper: $noSleep))->createTask(model: 'm', idempotencyKey: str_repeat('x', 255));
+check('an idempotencyKey of exactly 255 characters is accepted', count($t->calls) === 1);
 
 // An oversized body is stopped locally.
 try {
@@ -209,17 +238,33 @@ try {
 
 /* -- 5. Retry semantics ---------------------------------------------- */
 echo "retry semantics\n";
-// With an idempotency key, a 500 may be retried automatically.
-$t = new FakeTransport([errorEnvelope(500, 500, 'boom'), envelope($created, status: 202)]);
+/** A `/v1/*` failure body. */
+function v1Failure(int $status, string $type, string $code, string $message, array $headers = []): HttpResponse
+{
+    return new HttpResponse($status, $headers, json_encode(['error' => ['message' => $message, 'type' => $type, 'code' => $code, 'param' => null]]));
+}
+// A 500 on a create is retried under the SAME key: the server returns the original task, never a second one.
+$t = new FakeTransport([v1Failure(500, 'api_error', 'task_creation_failed', 'boom'), bareJson($created, 202)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$task = $client->createTask(model: 'm', input: ['a' => 1], idempotencyKey: 'k');
-check('createTask with key retries a 500', $task['taskId'] === 'task_1' && count($t->calls) === 2);
-
-// Without a key, no retry.
-$t = new FakeTransport([errorEnvelope(500, 500, 'boom'), envelope($created, status: 202)]);
+$task = $client->createTask(model: 'm', input: ['a' => 1]);
+check('a create retries a 500', $task['taskId'] === 'sr_1' && count($t->calls) === 2);
+check('... with the same generated key on both attempts',
+    $t->calls[0]['headers']['Idempotency-Key'] === $t->calls[1]['headers']['Idempotency-Key']);
+$t = new FakeTransport([new SparkRayTransportError('connection reset'), bareJson($created, 202)]);
+(new SparkRayClient(transport: $t, sleeper: $noSleep))->createTask(model: 'm', idempotencyKey: 'order-42');
+check('a connection reset on a create is retried under the caller\'s key',
+    count($t->calls) === 2 && $t->calls[1]['headers']['Idempotency-Key'] === 'order-42');
+// Two logical creates never share a key.
+$t = new FakeTransport([bareJson($created, 202), bareJson($created, 202)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-try { $client->createTask(model: 'm', input: ['a' => 1]); check('createTask without key does NOT retry', false); }
-catch (SparkRayError $e) { check('createTask without key does NOT retry', count($t->calls) === 1, 'calls=' . count($t->calls)); }
+$client->createTask(model: 'm');
+$client->createTask(model: 'm');
+check('two logical creates get two different keys',
+    $t->calls[0]['headers']['Idempotency-Key'] !== $t->calls[1]['headers']['Idempotency-Key']);
+// Price changed (409): raised at once, never resubmitted.
+$t = new FakeTransport([v1Failure(409, 'api_error', 'task_creation_failed', 'review the updated price'), bareJson($created, 202)]);
+try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->createTask(model: 'm', expectedCost: '0.04'); check('a price change is raised, not retried', false); }
+catch (SparkRayPriceChangedError $e) { check('a price change is raised, not retried', count($t->calls) === 1 && $e->status === 409); }
 
 // A 400 is never retried, not even for a call declared retryable.
 $t = new FakeTransport([errorEnvelope(400, 40004, 'change resolution'), envelope([])]);
@@ -236,7 +281,7 @@ catch (SparkRayError $e) {
 
 // A Retry-After beyond the ceiling is handed straight back.
 $t = new FakeTransport([errorEnvelope(429, 429, 'slow down', ['retry-after' => '600']), envelope([])]);
-$client = new SparkRayClient(transport: $t, sleeper: $noSleep, maxRetryDelaySeconds: 30.0);
+$client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 try { $client->listModels(); check('Retry-After beyond ceiling is handed back', false); }
 catch (SparkRayError $e) {
     check('Retry-After beyond ceiling is handed back', count($t->calls) === 1);
@@ -249,43 +294,21 @@ $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $client->listModels();
 check('Retry-After within ceiling is honoured then retried', count($t->calls) === 2);
 
-// Three business codes share the 503 status.
-$codes = [503 => 'temporarily unavailable', 50301 => 'no usable deployment', 50302 => 'refunded'];
-foreach ($codes as $code => $needle) {
-    $t = new FakeTransport([errorEnvelope(503, $code, 'unavailable'), errorEnvelope(503, $code, 'unavailable'), errorEnvelope(503, $code, 'unavailable')]);
-    $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-    try { $client->getTask('task_1'); check("503/$code raises", false); }
-    catch (SparkRayError $e) {
-        check("503/$code keeps its business code", $e->status === 503 && $e->businessCode === $code);
-        check("503/$code guidance is code-specific", stripos($e->guidance(), $needle) !== false, $e->guidance());
-    }
-}
-$t = new FakeTransport([errorEnvelope(400, 40003, 'mismatch')]);
-try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->commitUploadedFile('fil_1'); }
-catch (SparkRayError $e) {
-    check('40003 guidance says re-upload, not re-commit',
-        str_contains($e->guidance(), 'fresh upload ticket') && str_contains($e->guidance(), 'Retrying the commit'));
-}
-
-// Transport failure.
+// Transport failure on a read.
 $t = new FakeTransport([new SparkRayTransportError('net down'), envelope(['total' => 0, 'items' => []])]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $client->listModels();
 check('transport error retried on a retryable call', count($t->calls) === 2);
-$t = new FakeTransport([new SparkRayTransportError('net down')]);
-$client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-try { $client->createTask(model: 'm', input: ['a' => 1]); check('transport error not retried without key', false); }
-catch (SparkRayTransportError $e) { check('transport error not retried without key', count($t->calls) === 1); }
 
 // Malformed JSON.
 $t = new FakeTransport([new HttpResponse(200, [], '<html>gateway</html>')]);
-try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->getTask('t'); check('non-JSON body raises', false); }
+try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->getTask('sr_1'); check('non-JSON body raises', false); }
 catch (SparkRayError $e) { check('non-JSON body raises', str_contains($e->getMessage(), 'not a JSON object')); }
 
 // HTTP 200 with a business code other than 200.
 $t = new FakeTransport([new HttpResponse(200, [], json_encode(['code' => 40301, 'msg' => 'nope', 'request_id' => 'r']))]);
-try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->getTask('t'); check('HTTP 200 with code!=200 raises', false); }
-catch (SparkRayError $e) { check('HTTP 200 with code!=200 raises', $e->businessCode === 40301); }
+try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->getBalance(); check('HTTP 200 with code!=200 raises', false); }
+catch (SparkRayError $e) { check('HTTP 200 with code!=200 raises', $e->businessCode === 40301 && $e->status === 403); }
 
 /* -- 6. Polling ------------------------------------------------------ */
 echo "polling\n";
@@ -294,47 +317,61 @@ $succeeded = ['taskId' => 't', 'model' => 'm', 'state' => 'succeeded', 'cost' =>
     'createdAt' => 'x', 'output' => ['assets' => [['key' => 'a', 'url' => 'https://cdn/x.png', 'mime' => 'image/png']]]];
 $pending = $succeeded; $pending['output']['assets'][0] = ['key' => 'a', 'pending' => true];
 
-$t = new FakeTransport([envelope($running), envelope($running), envelope($succeeded)]);
+$t = new FakeTransport([bareJson($running), bareJson($running), bareJson($succeeded)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $seen = [];
 $final = $client->waitForTerminal('t', onUpdate: function (array $task) use (&$seen): void { $seen[] = $task['state']; });
-check('waitForTerminal polls to a terminal state', $final['state'] === 'succeeded' && count($t->calls) === 3);
+check('waitForTerminal polls GET /v1/tasks/{id} to a terminal state',
+    $final['state'] === 'succeeded' && count($t->calls) === 3 && $t->calls[0]['url'] === 'https://api.sparkray.ai/v1/tasks/t');
 check('onUpdate fires per poll', $seen === ['running', 'running', 'succeeded']);
 
-$t = new FakeTransport([envelope($pending), envelope($succeeded)]);
+$t = new FakeTransport([bareJson($pending), bareJson($succeeded)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $final = $client->waitForTerminal('t');
 check('succeeded-with-pending-assets keeps polling', count($t->calls) === 2 && SparkRayClient::readyAssets($final) !== []);
 
-$t = new FakeTransport(array_fill(0, 200, envelope($running)));
+$t = new FakeTransport(array_fill(0, 200, bareJson($running)));
 $realSleep = static function (float $s): void { usleep(20000); };
 $client = new SparkRayClient(transport: $t, sleeper: $realSleep);
-try { $client->waitForTerminal('t', timeoutSeconds: 0.05); check('wait timeout raises SparkRayTimeoutError', false); }
-catch (SparkRayTimeoutError $e) {
-    check('wait timeout raises SparkRayTimeoutError', $e->taskId === 't');
-    check('wait timeout message says remote state is unknown', str_contains($e->getMessage(), 'remote state is unknown'));
-    check('SparkRayTimeoutError is a SparkRayError', $e instanceof SparkRayError);
+try { $client->waitForTerminal('t', timeoutSeconds: 0.05); check('wait timeout raises SparkRayWaitTimeoutError', false); }
+catch (SparkRayWaitTimeoutError $e) {
+    check('wait timeout raises SparkRayWaitTimeoutError carrying the task ID', $e->taskId === 't');
+    check('wait timeout message says remote state is unknown', str_contains($e->getMessage(), 'remote state is')
+        && str_contains($e->getMessage(), 'never resubmit'));
+    check('SparkRayWaitTimeoutError is a SparkRayTimeoutError and a SparkRayError', $e instanceof SparkRayTimeoutError && $e instanceof SparkRayError);
 }
 
-$t = new FakeTransport([envelope(['taskId' => 't', 'state' => 'teleported', 'model' => 'm', 'cost' => '0', 'settled' => false, 'createdAt' => 'x'])]);
+$t = new FakeTransport([bareJson(['taskId' => 't', 'state' => 'teleported', 'model' => 'm', 'cost' => '0', 'settled' => false, 'createdAt' => 'x'])]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 try { $client->waitForTerminal('t'); check('unknown state is not treated as terminal', false); }
 catch (SparkRayError $e) { check('unknown state is not treated as terminal', str_contains($e->getMessage(), 'unknown task state')); }
 
 /* ── 7. retry / purge ──────────────────────────────────────────── */
 echo "retry / purge\n";
-$t = new FakeTransport([envelope(['taskId' => 't2', 'sourceTaskId' => 't1', 'state' => 'queued', 'estimatedCost' => '0.04', 'deadlineAt' => 'x'])]);
+$t = new FakeTransport([envelope(['taskId' => 'sr_2', 'sourceTaskId' => 'sr_1', 'state' => 'queued', 'estimatedCost' => '0.04'])]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$r = $client->retryTask('t1', 'k');
-check('retryTask returns sourceTaskId', $r['sourceTaskId'] === 't1');
-check('retryTask body carries taskId', json_decode($t->calls[0]['body'], true) === ['taskId' => 't1']);
+$r = $client->retryTask('sr_1', 'k', expectedCost: '0.04');
+check('retryTask returns sourceTaskId', $r['sourceTaskId'] === 'sr_1' && $r['taskId'] === 'sr_2');
+check('retryTask posts taskId and expectedCost to /api/v1/jobs/retry',
+    json_decode($t->calls[0]['body'], true) === ['taskId' => 'sr_1', 'expectedCost' => '0.04']
+    && $t->calls[0]['url'] === 'https://api.sparkray.ai/api/v1/jobs/retry');
+check('retryTask sends the given Idempotency-Key', ($t->calls[0]['headers']['Idempotency-Key'] ?? '') === 'k');
+$t = new FakeTransport([errorEnvelope(503, 503, 'busy'), envelope(['taskId' => 'sr_3', 'sourceTaskId' => 'sr_1', 'state' => 'queued', 'estimatedCost' => '0.04'])]);
+(new SparkRayClient(transport: $t, sleeper: $noSleep))->retryTask('sr_1');
+check('retryTask without a key generates one and retries under it',
+    count($t->calls) === 2 && str_starts_with($t->calls[0]['headers']['Idempotency-Key'] ?? '', 'sparkray-')
+    && $t->calls[0]['headers']['Idempotency-Key'] === $t->calls[1]['headers']['Idempotency-Key']);
 
-$t = new FakeTransport([errorEnvelope(500, 500, 'boom'), envelope(['taskId' => 't', 'contentState' => 'purged', 'billingRetained' => true, 'mediaDeletionPending' => true])]);
+$purged = ['taskId' => 't', 'contentState' => 'purged', 'contentRemovedBy' => 'user', 'purgedAt' => '2026-12-12T10:00:00Z',
+    'billingRetained' => true, 'mediaDeletionPending' => false];
+$t = new FakeTransport([v1Failure(503, 'api_error', 'purge_failed', 'try again'), bareJson($purged)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $p = $client->purgeTask('t');
-check('purge retries without any Idempotency-Key', count($t->calls) === 2);
-check('purge sends no Idempotency-Key header', !isset($t->calls[0]['headers']['Idempotency-Key']));
-check('purge reports billingRetained', $p['billingRetained'] === true);
+check('purge is DELETE /v1/tasks/{id}/content', $t->calls[0]['method'] === 'DELETE'
+    && $t->calls[0]['url'] === 'https://api.sparkray.ai/v1/tasks/t/content' && $t->calls[0]['body'] === null);
+check('purge retries without any Idempotency-Key', count($t->calls) === 2 && !isset($t->calls[0]['headers']['Idempotency-Key']));
+check('purge reports billingRetained', $p['billingRetained'] === true && $p['contentState'] === 'purged');
+check('there is no cancel method', !method_exists(SparkRayClient::class, 'cancelTask') && !method_exists(SparkRayClient::class, 'cancel'));
 
 /* -- 8. The three upload steps --------------------------------------- */
 echo "upload steps\n";
@@ -610,83 +647,78 @@ check('signature decodes to 32 bytes', strlen((string) base64_decode($sig2, true
 
 /* -- 13.5 Account, usage and task history ---------------------------- */
 echo "account and history\n";
-$balanceData = ['available' => '12.340000000', 'held' => '0.043200000', 'total' => '12.383200000'];
+$balanceData = ['balance' => '12.340000000', 'available' => '12.340000000', 'held' => '0.043200000', 'currency' => 'USD'];
 $t = new FakeTransport([envelope($balanceData)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $balance = $client->getBalance();
-check('getBalance reads GET /chat/credit',
+check('getBalance reads GET /api/v1/chat/credit',
     $t->calls[0]['method'] === 'GET' && $t->calls[0]['url'] === 'https://api.sparkray.ai/api/v1/chat/credit',
     $t->calls[0]['url']);
-check('getBalance unwraps the envelope data', $balance['available'] === '12.340000000');
+check('getBalance unwraps the envelope data', $balance['available'] === '12.340000000' && $balance['currency'] === 'USD');
 check('getBalance sends no body', $t->calls[0]['body'] === null);
 
-$usageData = ['from' => '2026-09-01', 'to' => '2026-09-08', 'currency' => 'USD',
-    'totalCalls' => 12, 'totalSpend' => '1.234000000', 'days' => [], 'models' => []];
+$usageData = ['from' => '2026-09-01', 'to' => '2026-09-08', 'timeZone' => 'UTC', 'totalCalls' => 12,
+    'totalSpend' => '1.234000000', 'pendingCalls' => 0, 'heldUsd' => '0', 'days' => [], 'models' => [], 'origins' => [], 'keys' => []];
 $t = new FakeTransport([envelope($usageData)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$usage = $client->getUsage('2026-09-01', '2026-09-08');
-check('getUsage encodes from/to',
-    str_contains($t->calls[0]['url'], '/usage?') && str_contains($t->calls[0]['url'], 'from=2026-09-01')
-    && str_contains($t->calls[0]['url'], 'to=2026-09-08'), $t->calls[0]['url']);
+$usage = $client->getUsage('2026-09-01', '2026-09-08', model: 'm/a');
+check('getUsage encodes from/to/model',
+    str_contains($t->calls[0]['url'], '/api/v1/usage?') && str_contains($t->calls[0]['url'], 'from=2026-09-01')
+    && str_contains($t->calls[0]['url'], 'to=2026-09-08') && str_contains($t->calls[0]['url'], 'model=m%2Fa'), $t->calls[0]['url']);
 check('getUsage unwraps the envelope data', $usage['totalSpend'] === '1.234000000');
 
-// With no parameters at all, not even a question mark goes out: the contract states plainly that
-// empty parameters are rejected.
+// With no parameters at all, not even a question mark goes out.
 $t = new FakeTransport([envelope($usageData)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $client->getUsage();
 check('getUsage with no bounds sends no query string at all',
     $t->calls[0]['url'] === 'https://api.sparkray.ai/api/v1/usage', $t->calls[0]['url']);
 
-// These are calendar dates, not instants. A timestamp is stopped on the spot rather than becoming
-// a quietly misaligned window.
-try { (new SparkRayClient(transport: new FakeTransport([]), sleeper: $noSleep))->getUsage('2026-09-01T00:00:00Z'); 
+// Usage bounds are calendar dates, not instants.
+try { (new SparkRayClient(transport: new FakeTransport([]), sleeper: $noSleep))->getUsage('2026-09-01T00:00:00Z');
     check('getUsage rejects a timestamp where a date belongs', false); }
 catch (InvalidArgumentException $e) {
     check('getUsage rejects a timestamp where a date belongs', str_contains($e->getMessage(), 'YYYY-MM-DD'), $e->getMessage());
 }
 
-$page1 = ['items' => [['taskId' => 't1'], ['taskId' => 't2']], 'hasMore' => true, 'nextCursor' => 'cur_2'];
-$page2 = ['items' => [['taskId' => 't3']], 'hasMore' => false];
-$t = new FakeTransport([envelope($page1)]);
+// GET /v1/tasks: {object: "list", data, has_more, next_cursor}.
+$page1 = ['object' => 'list', 'data' => [['taskId' => 't1'], ['taskId' => 't2']], 'has_more' => true, 'next_cursor' => 'cur_2'];
+$page2 = ['object' => 'list', 'data' => [['taskId' => 't3']], 'has_more' => false, 'next_cursor' => ''];
+$t = new FakeTransport([bareJson($page1)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$list = $client->listTasks(from: '2026-09-01', to: '2026-09-08', state: 'succeeded', model: 'demo/1.0/text-to-image', limit: 50, cursor: 'cur_1');
-check('listTasks unwraps items/hasMore/nextCursor',
-    count($list['items']) === 2 && $list['hasMore'] === true && $list['nextCursor'] === 'cur_2');
-foreach (['from=2026-09-01', 'to=2026-09-08', 'state=succeeded', 'model=demo', 'limit=50', 'cursor=cur_1'] as $fragment) {
+$list = $client->listTasks(from: '2026-09-01', to: '2026-09-08T00:00:00Z', state: ['succeeded', 'failed'],
+    model: ['demo/1.0/text-to-image', 'demo/2.0/text-to-image'], limit: 50, cursor: 'cur_1', id: 'sr_9', q: 'req_1');
+check('listTasks returns data/has_more/next_cursor',
+    count($list['data']) === 2 && $list['has_more'] === true && $list['next_cursor'] === 'cur_2');
+check('listTasks reads GET /v1/tasks', str_starts_with($t->calls[0]['url'], 'https://api.sparkray.ai/v1/tasks?'), $t->calls[0]['url']);
+foreach (['from=2026-09-01', 'to=2026-09-08T00%3A00%3A00Z', 'state=succeeded%2Cfailed', 'model=demo%2F1.0%2Ftext-to-image',
+    'model=demo%2F2.0%2Ftext-to-image', 'limit=50', 'cursor=cur_1', 'id=sr_9', 'q=req_1'] as $fragment) {
     check("listTasks encodes $fragment", str_contains($t->calls[0]['url'], $fragment), $t->calls[0]['url']);
 }
 
-$t = new FakeTransport([envelope($page2)]);
+$t = new FakeTransport([bareJson($page2)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $client->listTasks();
 check('listTasks with no filters sends no query string at all',
-    $t->calls[0]['url'] === 'https://api.sparkray.ai/api/v1/jobs', $t->calls[0]['url']);
+    $t->calls[0]['url'] === 'https://api.sparkray.ai/v1/tasks', $t->calls[0]['url']);
 
-// limit rejects non-positive values only. The upper bound is deliberately not enforced locally: the
-// day the platform relaxes it to 200, a hard local ceiling would reject a value that already works,
-// and the user would see nothing but the SDK refusing.
 foreach ([0, -1] as $badLimit) {
     try { (new SparkRayClient(transport: new FakeTransport([]), sleeper: $noSleep))->listTasks(limit: $badLimit);
         check("listTasks rejects limit=$badLimit", false); }
     catch (InvalidArgumentException $e) { check("listTasks rejects limit=$badLimit", true); }
 }
-$t = new FakeTransport([envelope($page2)]);
-(new SparkRayClient(transport: $t, sleeper: $noSleep))->listTasks(limit: 500);
-check('listTasks does not impose a local ceiling on limit',
-    str_contains($t->calls[0]['url'], 'limit=500'), $t->calls[0]['url']);
-
-// An empty string means "the computed filter came out empty", not "unset". Sending it earns a 400;
-// dropping it silently is worse, because the caller gets the entire unfiltered list with no way to
-// notice.
-try { (new SparkRayClient(transport: new FakeTransport([]), sleeper: $noSleep))->listTasks(state: '');
-    check('listTasks refuses an empty filter instead of dropping it', false); }
-catch (InvalidArgumentException $e) {
-    check('listTasks refuses an empty filter instead of dropping it', str_contains($e->getMessage(), 'state'), $e->getMessage());
+foreach (['an empty state' => static fn (SparkRayClient $c) => $c->listTasks(state: ''),
+    'a malformed date' => static fn (SparkRayClient $c) => $c->listTasks(from: '12/01/2026'),
+    'a blank model in a list' => static fn (SparkRayClient $c) => $c->listTasks(model: ['a', ' ']),
+    'an empty cursor' => static fn (SparkRayClient $c) => $c->listTasks(cursor: ''),
+] as $label => $call) {
+    $t = new FakeTransport([]);
+    try { $call(new SparkRayClient(transport: $t, sleeper: $noSleep)); check("listTasks refuses $label", false); }
+    catch (InvalidArgumentException) { check("listTasks refuses $label", $t->calls === []); }
 }
 
 // Paging: every page repeats all the filters and moves only the cursor.
-$t = new FakeTransport([envelope($page1), envelope($page2)]);
+$t = new FakeTransport([bareJson($page1), bareJson($page2)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $walked = iterator_to_array($client->iterTasks(from: '2026-09-01', state: 'succeeded'), false);
 check('iterTasks yields every item across pages',
@@ -697,25 +729,27 @@ check('iterTasks repeats every filter on the second page',
 check('iterTasks carries the server cursor through unchanged',
     str_contains($t->calls[1]['url'], 'cursor=cur_2') && !str_contains($t->calls[0]['url'], 'cursor='),
     $t->calls[1]['url']);
-check('iterTasks stops when hasMore is false', count($t->calls) === 2);
+check('iterTasks stops when has_more is false', count($t->calls) === 2);
+$t = new FakeTransport([]);
+try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->iterTasks(state: ''); check('iterTasks checks its arguments when called', false); }
+catch (InvalidArgumentException) { check('iterTasks checks its arguments when called', $t->calls === []); }
 
-// Trusting hasMore alone turns a hasMore:true with no cursor into endless paging - billing for API
-// calls forever, while from the outside it just looks like a hang. Both stop conditions are checked.
-foreach ([['hasMore' => true], ['hasMore' => true, 'nextCursor' => '']] as $index => $brokenTail) {
-    $t = new FakeTransport(array_fill(0, 20, envelope(['items' => [['taskId' => 'x']]] + $brokenTail)));
+// Trusting has_more alone turns has_more:true with no cursor into endless paging.
+foreach ([['has_more' => true], ['has_more' => true, 'next_cursor' => '']] as $index => $brokenTail) {
+    $t = new FakeTransport(array_fill(0, 20, bareJson(['object' => 'list', 'data' => [['taskId' => 'x']]] + $brokenTail)));
     $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
     $walked = iterator_to_array($client->iterTasks(), false);
-    check('iterTasks stops on hasMore=true with no usable cursor #' . ($index + 1),
+    check('iterTasks stops on has_more=true with no usable cursor #' . ($index + 1),
         count($t->calls) === 1 && count($walked) === 1, 'calls=' . count($t->calls));
 }
+$t = new FakeTransport(array_fill(0, 3, bareJson(['object' => 'list', 'data' => [['taskId' => 'x']], 'has_more' => true, 'next_cursor' => 'same'])));
+try { iterator_to_array((new SparkRayClient(transport: $t, sleeper: $noSleep))->iterTasks(), false); check('iterTasks refuses a repeated cursor', false); }
+catch (SparkRayError $e) { check('iterTasks refuses a repeated cursor', count($t->calls) === 2 && str_contains($e->getMessage(), 'cursor')); }
 
-// An HTTP 200 with a business code other than 200 must never be read as success. It matters most on
-// these three endpoints: treated as success, the caller receives an empty result - an empty balance,
-// zero usage, an empty task list - and every one of those looks like a plausible answer.
+// An HTTP 200 with a business code other than 200 must never be read as success.
 $blankCases = [
     'getBalance' => static fn (SparkRayClient $c): array => $c->getBalance(),
     'getUsage' => static fn (SparkRayClient $c): array => $c->getUsage(),
-    'listTasks' => static fn (SparkRayClient $c): array => $c->listTasks(),
 ];
 foreach ($blankCases as $label => $call) {
     $t = new FakeTransport([new HttpResponse(200, [], json_encode(
@@ -739,55 +773,13 @@ foreach ($blankCases as $label => $call) {
             str_contains($e->getMessage(), 'omitted data'), $e->getMessage());
     }
 }
-// All three are read-only and safe to resend, so they should be retried automatically.
 $t = new FakeTransport([errorEnvelope(500, 500, 'boom'), envelope($balanceData)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $client->getBalance();
 check('a read-only account call retries a 500', count($t->calls) === 2);
 
-/* -- 13.6 createTask's wait, and isTerminal -------------------------- */
-echo "wait and isTerminal\n";
-$t = new FakeTransport([envelope($created, status: 202)]);
-$client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$client->createTask(model: 'm', input: ['prompt' => 'p'], idempotencyKey: 'k');
-check('no waitSeconds means no query string on createTask',
-    $t->calls[0]['url'] === 'https://api.sparkray.ai/api/v1/jobs/createTask', $t->calls[0]['url']);
-
-$t = new FakeTransport([envelope($succeeded)]);
-$client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$done = $client->createTask(model: 'm', input: ['prompt' => 'p'], idempotencyKey: 'k', waitSeconds: 30);
-check('waitSeconds goes on the query string', str_contains($t->calls[0]['url'], '?wait=30'), $t->calls[0]['url']);
-// The local request timeout has to accommodate the server-side wait. The collision shows up as
-// "wait appears to do nothing", when the real cause is the local side cutting the call off while the
-// server is still waiting.
-check('the local timeout leaves room for the server-side wait',
-    $t->calls[0]['timeout'] >= 30.0 + 9.0, (string) $t->calls[0]['timeout']);
-check('a terminal record comes back whole', $done['state'] === 'succeeded');
-
-// The server clamps anything over 60 to 60 and ignores non-positive integers. Nothing is clamped
-// locally: copying the ceiling here would bury a constant that will expire. Only negatives are
-// rejected, being a caller error rather than a platform limit.
-$t = new FakeTransport([envelope($created, status: 202)]);
-$client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$client->createTask(model: 'm', input: ['prompt' => 'p'], idempotencyKey: 'k', waitSeconds: 90);
-check('waitSeconds above the server ceiling is sent unclamped',
-    str_contains($t->calls[0]['url'], 'wait=90'), $t->calls[0]['url']);
-check('... and the local timeout still covers it',
-    $t->calls[0]['timeout'] >= 90.0 + 9.0, (string) $t->calls[0]['timeout']);
-$t = new FakeTransport([envelope($created, status: 202)]);
-$client = new SparkRayClient(transport: $t, sleeper: $noSleep);
-$client->createTask(model: 'm', input: ['prompt' => 'p'], idempotencyKey: 'k', waitSeconds: 0);
-check('waitSeconds 0 is passed through for the server to ignore',
-    str_contains($t->calls[0]['url'], 'wait=0'), $t->calls[0]['url']);
-try {
-    (new SparkRayClient(transport: new FakeTransport([]), sleeper: $noSleep))
-        ->createTask(model: 'm', input: ['a' => 1], idempotencyKey: 'k', waitSeconds: -1);
-    check('a negative waitSeconds is refused', false);
-} catch (InvalidArgumentException $e) { check('a negative waitSeconds is refused', true); }
-
-// When wait runs out, what comes back is a 202 acceptance response - the same shape as a terminal
-// record, differing only in state. The assumption "I passed wait, so it must be finished" silently
-// carries a still-running task forward.
+/* -- 13.6 isTerminal and review_pending ------------------------------ */
+echo "isTerminal and review_pending\n";
 check('an accepted response is not terminal', SparkRayClient::isTerminal($created) === false);
 check('a finished record is terminal', SparkRayClient::isTerminal($succeeded) === true);
 foreach (['failed', 'canceled', 'expired'] as $terminalState) {
@@ -796,12 +788,14 @@ foreach (['failed', 'canceled', 'expired'] as $terminalState) {
 foreach (['queued', 'running'] as $activeState) {
     check("isTerminal rejects $activeState", SparkRayClient::isTerminal(['state' => $activeState]) === false);
 }
-// An unrecognised state is not terminal: treating it as such would silently discard a task that is
-// still running and still being billed.
 check('isTerminal treats an unknown state as not terminal',
     SparkRayClient::isTerminal(['state' => 'teleported']) === false);
 check('isTerminal is safe on a record with no state at all',
     SparkRayClient::isTerminal(['taskId' => 't']) === false && SparkRayClient::isTerminal([]) === false);
+check('review_pending on a queued task is pending verification',
+    SparkRayClient::isReviewPending(['state' => 'queued', 'errorCode' => 'review_pending']));
+check('review_pending on a terminal task is not',
+    !SparkRayClient::isReviewPending(['state' => 'failed', 'errorCode' => 'review_pending']));
 
 /* -- 14. User-Agent and idempotency-key prefixes --------------------- */
 echo "User-Agent\n";
@@ -850,7 +844,7 @@ foreach ([40003, 40303, 40310, 50301, 50302] as $goneCode) {
 /* -- 16. A poll's timeout is clamped to the remaining budget ---------- */
 echo "polling timeout semantics\n";
 // One polling attempt timing out is not this wait failing. While budget remains, keep polling.
-$t = new FakeTransport([new SparkRayTimeoutError('poll timed out'), envelope($succeeded)]);
+$t = new FakeTransport([new SparkRayTimeoutError('poll timed out'), bareJson($succeeded)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep, maxRetries: 0);
 // Wrapped in a try because the way this guard fails is by letting an exception escape. Uncaught,
 // the whole suite would fatal here and the dozens of assertions after it would never run - a guard
@@ -878,7 +872,7 @@ try {
 }
 
 // A single poll never gets a timeout longer than the whole wait.
-$t = new FakeTransport([envelope($succeeded)]);
+$t = new FakeTransport([bareJson($succeeded)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);
 $client->waitForTerminal('t', timeoutSeconds: 5.0);
 check('a poll is never given more time than the wait has left',
@@ -1019,7 +1013,7 @@ catch (SparkRayError $e) {
 
 // waitForTerminal treats such a poll like one that timed out: it waits as asked and polls again.
 $doneTask = ['taskId' => 't', 'model' => 'm', 'state' => 'succeeded', 'cost' => '0', 'settled' => true, 'createdAt' => 'x'];
-$t = new FakeTransport([errorEnvelope(429, 429, 'slow', ['retry-after' => '3']), envelope($doneTask)]);
+$t = new FakeTransport([errorEnvelope(429, 429, 'slow', ['retry-after' => '3']), bareJson($doneTask)]);
 $slept = [];
 $client = new SparkRayClient(transport: $t, requestTimeoutSeconds: 2.0,
     sleeper: static function (float $s) use (&$slept): void { $slept[] = $s; });
@@ -1317,9 +1311,9 @@ foreach ([40003, 40004, 40310, 409, 40901, 503, 50301, 50302] as $documentedCode
 // real parameters. Named arguments are checked too: a misspelt one is a fatal error in PHP, but only
 // when that line runs, and nobody runs a README.
 $assetCalls = [];
-preg_match_all('/assets->(characters->)?([A-Za-z]+)\(([^()]*(?:\([^()]*\)[^()]*)*)\)/', $readme, $assetMatches, PREG_SET_ORDER);
-foreach ($assetMatches as [, $onCharacters, $method, $arguments]) {
-    $assetCalls[] = [$onCharacters === '' ? SparkRayAssets::class : SparkRayAssetCharacters::class, $method, $arguments];
+preg_match_all('/assets->([A-Za-z]+)\(([^()]*(?:\([^()]*\)[^()]*)*)\)/', $readme, $assetMatches, PREG_SET_ORDER);
+foreach ($assetMatches as [, $method, $arguments]) {
+    $assetCalls[] = [SparkRayAssets::class, $method, $arguments];
 }
 check('the README shows the asset library at all', count($assetCalls) >= 10, (string) count($assetCalls));
 foreach ($assetCalls as [$class, $method, $arguments]) {

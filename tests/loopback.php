@@ -90,7 +90,7 @@ foreach (['CurlTransport' => new CurlTransport(), 'StreamTransport' => new Strea
     // A GET with an auth header genuinely crossed the network.
     $echo = $client->getTask('task_live');
     check("$name: GET reaches the server", $echo['method'] === 'GET');
-    check("$name: query string preserved", str_contains($echo['path'], '/jobs/recordInfo'));
+    check("$name: the task is read from the unified endpoint", $echo['path'] === '/v1/tasks/task_live', (string) $echo['path']);
     check("$name: Authorization arrives", ($echo['headers']['authorization'] ?? '') === 'Bearer sk-sr-' . str_repeat('b', 48));
     check("$name: User-Agent arrives", str_starts_with($echo['headers']['user-agent'] ?? '', SparkRayClient::USER_AGENT_PRODUCT));
 

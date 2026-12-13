@@ -12,6 +12,10 @@ require_once __DIR__ . '/../src/SparkRayClient.php';
 
 use SparkRay\HttpResponse;
 use SparkRay\SparkRayAuthenticationError;
+use SparkRay\SparkRayBudgetExceededError;
+use SparkRay\SparkRayQuoteUnusableError;
+use SparkRay\SparkRaySpendGuardError;
+use SparkRay\SparkRayTaskFailedError;
 use SparkRay\SparkRayBillingError;
 use SparkRay\SparkRayClient;
 use SparkRay\SparkRayConcurrencyLimitError;
@@ -252,6 +256,152 @@ check('a concurrency 429 is surfaced at once', $e instanceof SparkRayConcurrency
 $t = new ScriptedTransport([new \SparkRay\SparkRayTransportError('reset'), new \SparkRay\SparkRayTimeoutError('slow'), bare(['ok' => true])]);
 call(new SparkRayClient(transport: $t, sleeper: $noSleep), 'GET', '/v1/tasks');
 check('network errors and timeouts are retried on a retryable call', count($t->calls) === 3);
+
+/* -- Money ---------------------------------------------------------------- */
+echo "money\n";
+foreach ([
+    ['0.050000000', 50_000_000], ['1', 1_000_000_000], ['0.000000001', 1], [' 2.5 ', 2_500_000_000],
+    ['0.1000000000000', 100_000_000], ['-0.5', -500_000_000], [3, 3_000_000_000],
+] as [$input, $nanos]) {
+    check('parseUsd(' . json_encode($input) . ') is exact', SparkRayClient::parseUsd($input) === $nanos, var_export(SparkRayClient::parseUsd($input), true));
+}
+foreach ([null, '', '  ', 'abc', '1e-3', '.5', '0.0000000001', 0.05, true, '1,5', '1000000000.0', ['1']] as $bad) {
+    check('parseUsd(' . json_encode($bad) . ') is null', SparkRayClient::parseUsd($bad) === null);
+}
+check('formatUsd round-trips nine decimals', SparkRayClient::formatUsd(50_000_000) === '0.050000000' && SparkRayClient::formatUsd(-1) === '-0.000000001');
+
+/* -- Spend guard ---------------------------------------------------------- */
+echo "spend guard\n";
+$usable = ['serverTime' => '2026-12-12T10:00:00Z', 'model' => 'm', 'amountUsd' => '0.050000000', 'amount' => '0.050000000',
+    'currency' => 'USD', 'unit' => 'image', 'quantity' => '1', 'priceType' => 'estimate'];
+$check = SparkRayClient::checkQuote($usable, '0.10');
+check('a usable quote passes', $check->amountNanos === 50_000_000 && $check->worstCaseNanos === 50_000_000);
+check('expectedCost is the quoted amount exactly as sent', $check->expectedCost === '0.050000000');
+check('the ceiling is kept in nano-dollars', $check->maxCostNanos === 100_000_000);
+$fallback = $usable;
+unset($fallback['amountUsd']);
+check('amount is the fallback when amountUsd is absent', SparkRayClient::checkQuote($fallback)->expectedCost === '0.050000000');
+$fallback['amountUsd'] = '';
+check('... and when amountUsd is empty', SparkRayClient::checkQuote($fallback)->amountNanos === 50_000_000);
+foreach ([
+    'missing amount' => ['model' => 'm', 'currency' => 'USD'],
+    'empty amounts' => ['amountUsd' => '', 'amount' => ''],
+    'a malformed amount' => ['amountUsd' => 'n/a', 'amount' => '0.05'],
+    'a zero amount' => ['amountUsd' => '0.000000000'],
+    'a negative amount' => ['amountUsd' => '-0.01'],
+    'a float amount' => ['amountUsd' => 0.05],
+    'a null amount' => ['amountUsd' => null, 'amount' => null],
+] as $label => $quote) {
+    try { SparkRayClient::checkQuote($quote, '1'); check("$label fails closed", false); }
+    catch (SparkRayQuoteUnusableError $e) { check("$label fails closed", $e->quote === $quote && $e instanceof SparkRaySpendGuardError); }
+}
+$worst = $usable + ['maxAmountUsd' => '0.200000000'];
+check('the worst case is maxAmountUsd when it is higher', SparkRayClient::checkQuote($worst)->worstCaseNanos === 200_000_000);
+check('an unparseable maxAmountUsd falls back to amountUsd',
+    SparkRayClient::checkQuote($usable + ['maxAmountUsd' => 'soon'])->worstCaseNanos === 50_000_000);
+try { SparkRayClient::checkQuote($worst, '0.10'); check('a worst case above the ceiling is refused', false); }
+catch (SparkRayBudgetExceededError $e) {
+    check('a worst case above the ceiling is refused', $e->worstCaseUsd === '0.200000000' && $e->maxCostUsd === '0.100000000');
+}
+check('a worst case equal to the ceiling is allowed', SparkRayClient::checkQuote($usable, '0.05')->worstCaseNanos === 50_000_000);
+try { SparkRayClient::checkQuote(['amountUsd' => '0.050000001'], '0.05'); check('one nano-dollar above the ceiling is refused', false); }
+catch (SparkRayBudgetExceededError) { check('one nano-dollar above the ceiling is refused', true); }
+foreach (['0', '-1', 'abc', ''] as $badCeiling) {
+    try { SparkRayClient::checkQuote($usable, $badCeiling); check("a ceiling of '$badCeiling' is refused", false); }
+    catch (InvalidArgumentException) { check("a ceiling of '$badCeiling' is refused", true); }
+}
+
+/* -- The guarded run ------------------------------------------------------ */
+echo "guarded run\n";
+$accepted = ['taskId' => 'sr_1', 'id' => 'sr_1', 'model' => 'm', 'state' => 'queued', 'estimatedCost' => '0.050000000',
+    'createdAt' => '2026-12-12T10:00:00Z'];
+$done = ['taskId' => 'sr_1', 'model' => 'm', 'state' => 'succeeded', 'cost' => '0.050000000', 'settled' => true,
+    'createdAt' => '2026-12-12T10:00:00Z', 'deadlineAt' => '2099-01-01T00:00:00Z', 'contentState' => 'present',
+    'retention' => ['outputsExpireAt' => '2099-01-01T00:00:00Z', 'promptsExpireAt' => '2099-01-01T00:00:00Z', 'source' => 'platform'],
+    'output' => ['images' => ['https://cdn.example.com/a.png']]];
+$t = new ScriptedTransport([env($usable), bare($accepted, 202), bare($done)]);
+$result = (new SparkRayClient(transport: $t, sleeper: $noSleep))->run('m', ['prompt' => 'p'], maxCostUsd: '0.10');
+check('run quotes, creates and waits', $result['state'] === 'succeeded' && count($t->calls) === 3);
+check('run quotes first, at the job surface', $t->calls[0]['url'] === 'https://api.sparkray.ai/api/v1/jobs/quote');
+check('run creates at /v1/tasks with expectedCost = the quoted amountUsd',
+    $t->calls[1]['url'] === 'https://api.sparkray.ai/v1/tasks'
+    && json_decode((string) $t->calls[1]['body'], true)['expectedCost'] === '0.050000000');
+check('run sends an Idempotency-Key on the create', str_starts_with($t->calls[1]['headers']['Idempotency-Key'] ?? '', 'sparkray-'));
+
+foreach ([
+    'an unusable quote' => [env(['model' => 'm', 'currency' => 'USD']), SparkRayQuoteUnusableError::class],
+    'a zero quote' => [env(['amountUsd' => '0', 'amount' => '0']), SparkRayQuoteUnusableError::class],
+    'a quote over the ceiling' => [env($usable + ['maxAmountUsd' => '5.000000000']), SparkRayBudgetExceededError::class],
+] as $label => [$response, $class]) {
+    $t = new ScriptedTransport([$response]);
+    try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->run('m', [], maxCostUsd: '1'); check("$label creates nothing", false); }
+    catch (SparkRayError $e) { check("$label creates nothing", $e instanceof $class && count($t->calls) === 1, get_class($e)); }
+}
+$t = new ScriptedTransport(array_fill(0, 3, envError(503, 503, 'pricing is temporarily unavailable')));
+try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->run('m', [], maxCostUsd: '1'); check('pricing unavailable creates nothing', false); }
+catch (SparkRayPricingUnavailableError $e) {
+    check('pricing unavailable creates nothing', count($t->calls) === 3
+        && count(array_filter($t->calls, static fn (array $c): bool => str_contains($c['url'], '/v1/tasks'))) === 0);
+}
+$t = new ScriptedTransport([env($usable), v1Error(409, 'api_error', 'task_creation_failed', 'review the updated price'), bare($accepted, 202)]);
+try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->run('m', [], maxCostUsd: '1'); check('a price change stops the run', false); }
+catch (SparkRayPriceChangedError $e) { check('a price change stops the run without resubmitting', count($t->calls) === 2 && $e->status === 409); }
+$t = new ScriptedTransport([]);
+try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->run('m', [], maxCostUsd: '0'); check('a bad ceiling is refused before any call', false); }
+catch (InvalidArgumentException) { check('a bad ceiling is refused before any call', $t->calls === []); }
+
+// A duplicate submit with the same key creates once: the first attempt's outcome is unknown (the
+// connection dropped), the retry carries the same key, and the server answers with the original task.
+$t = new ScriptedTransport([env($usable), new \SparkRay\SparkRayTransportError('connection reset'), bare($accepted, 202)]);
+$created = (new SparkRayClient(transport: $t, sleeper: $noSleep))->run('m', [], maxCostUsd: '1', idempotencyKey: 'order-42', wait: false);
+$createCalls = array_values(array_filter($t->calls, static fn (array $c): bool => $c['url'] === 'https://api.sparkray.ai/v1/tasks'));
+check('an ambiguous create is retried under the same key and yields the original task',
+    $created['taskId'] === 'sr_1' && count($createCalls) === 2
+    && $createCalls[0]['headers']['Idempotency-Key'] === 'order-42' && $createCalls[1]['headers']['Idempotency-Key'] === 'order-42'
+    && $createCalls[0]['body'] === $createCalls[1]['body']);
+
+/* -- Waiting -------------------------------------------------------------- */
+echo "waiting\n";
+$failedTask = ['taskId' => 'sr_1', 'model' => 'm', 'state' => 'failed', 'cost' => '0', 'settled' => true,
+    'createdAt' => '2026-12-12T10:00:00Z', 'deadlineAt' => '2099-01-01T00:00:00Z', 'errorCode' => 'submission_rejected',
+    'errorMessage' => 'rejected before running'];
+$t = new ScriptedTransport([env($usable), bare($accepted, 202), bare($failedTask)]);
+try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->run('m', [], maxCostUsd: '1'); check('a failed task raises', false); }
+catch (SparkRayTaskFailedError $e) {
+    check('a failed task raises SparkRayTaskFailedError with its details',
+        $e->taskId === 'sr_1' && $e->state === 'failed' && $e->errorCode === 'submission_rejected'
+        && $e->errorMessage === 'rejected before running' && $e->settled === true && $e->cost === '0');
+}
+$t = new ScriptedTransport([bare($failedTask)]);
+$returned = (new SparkRayClient(transport: $t, sleeper: $noSleep))->waitForTerminal('sr_1');
+check('waitForTerminal returns a failed task unless asked to raise', $returned['state'] === 'failed');
+
+$reviewing = ['taskId' => 'sr_1', 'model' => 'm', 'state' => 'queued', 'cost' => '0.05', 'settled' => false,
+    'createdAt' => '2026-12-12T10:00:00Z', 'deadlineAt' => '2099-01-01T00:00:00Z', 'errorCode' => 'review_pending'];
+$t = new ScriptedTransport([bare($reviewing), bare($reviewing), bare($done)]);
+$final = (new SparkRayClient(transport: $t, sleeper: $noSleep))->waitForTerminal('sr_1', raiseOnFailure: true);
+check('review_pending keeps polling and is not a failure', $final['state'] === 'succeeded' && count($t->calls) === 3);
+
+$slept = [];
+$runningPast = ['taskId' => 'sr_1', 'model' => 'm', 'state' => 'running', 'cost' => '0.05', 'settled' => false,
+    'createdAt' => '2000-01-01T00:00:00Z', 'deadlineAt' => '2000-01-01T00:20:00Z'];
+$t = new ScriptedTransport(array_fill(0, 5, bare($runningPast)));
+try { (new SparkRayClient(transport: $t, sleeper: $recordSleep))->waitForTerminal('sr_1'); check('the default wait ends at deadlineAt + 60 s', false); }
+catch (\SparkRay\SparkRayWaitTimeoutError $e) {
+    check('the default wait ends at deadlineAt + 60 s and the error carries the task ID',
+        $e->taskId === 'sr_1' && count($t->calls) === 1, 'calls=' . count($t->calls));
+}
+
+$slept = [];
+$running = $runningPast;
+$running['deadlineAt'] = '2099-01-01T00:00:00Z';
+$t = new ScriptedTransport([bare($running), bare($running), bare($running), bare($running), bare($running), bare($done)]);
+(new SparkRayClient(transport: $t, sleeper: $recordSleep))->waitForTerminal('sr_1');
+check('polling starts near 2 s and backs off to at most 5 s',
+    count($slept) === 5 && $slept[0] >= 1.5 && $slept[0] <= 2.5 && max($slept) <= 5.0, json_encode($slept));
+$t = new ScriptedTransport([envError(503, 503, 'busy'), envError(503, 503, 'busy'), envError(503, 503, 'busy'), bare($done)]);
+$final = (new SparkRayClient(transport: $t, sleeper: $noSleep))->waitForTerminal('sr_1', timeoutSeconds: 60.0);
+check('transient poll errors are retried inside the wait', $final['state'] === 'succeeded' && count($t->calls) === 4);
 
 /* @@ more sections are appended below @@ */
 
