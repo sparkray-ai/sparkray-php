@@ -716,8 +716,8 @@ final class SparkRayWebhookError extends \RuntimeException
 {
     /**
      * @param string $reason One of: body_too_large, invalid_json, invalid_payload,
-     *                       invalid_secret, invalid_signature, invalid_timestamp,
-     *                       stale_timestamp, missing_signature.
+     *                       invalid_secret, invalid_signature, malformed_signature,
+     *                       invalid_timestamp, stale_timestamp, missing_header.
      */
     public function __construct(public readonly string $reason, string $message)
     {
@@ -3470,117 +3470,129 @@ final class SparkRayAssets
 
 /* -- Webhook verification -------------------------------------------------- */
 
-/** A delivery that passed every check. Safe to act on. */
+/**
+ * A delivery that passed every check: a signature matched and the timestamp is
+ * fresh.
+ *
+ * Treat it as a hint, not as the record. Answer 2xx quickly, deduplicate on
+ * `$deliveryId`, and re-read the task with {@see SparkRayClient::getTask()}
+ * before acting on money or files: the task record is authoritative, and a
+ * repeated delivery never re-runs or re-bills a task.
+ */
 final class VerifiedWebhook
 {
     /**
      * @param array<string,mixed> $payload    The decoded body, exactly as delivered.
-     * @param int                 $timestamp  Unix seconds from the signature header.
-     * @param string|null         $deliveryId Stable delivery ID (`request_id`), v2 only.
+     * @param string              $event      `task.succeeded`, `task.failed` or `webhook.test`. Any
+     *                                        other value is passed through unchanged; ignore what
+     *                                        you do not handle.
+     * @param string|null         $taskId     The task the delivery is about; null for `webhook.test`.
+     * @param int                 $timestamp  Unix seconds from `X-SparkRay-Timestamp`.
+     * @param string|null         $deliveryId `X-SparkRay-Delivery` when it was passed in. Deduplicate on it.
      */
     public function __construct(
         public readonly array $payload,
-        public readonly int $payloadVersion,
-        public readonly string $taskId,
+        public readonly string $event,
+        public readonly ?string $taskId,
         public readonly int $timestamp,
         public readonly ?string $deliveryId = null,
     ) {
     }
 
-    /** The task state. Both payload versions spell this key the same way. */
-    public function state(): ?TaskState
+    /** True for the `webhook.test` delivery, whose body is `{"event":"webhook.test","test":true,"version":1}`. */
+    public function isTest(): bool
     {
-        $record = $this->payloadVersion === 2 ? ($this->payload['data'] ?? null) : $this->payload;
-        if (!is_array($record) || !is_string($record['state'] ?? null)) {
-            return null;
-        }
-
-        return TaskState::tryFrom($record['state']);
+        return $this->event === SparkRayWebhook::EVENT_TEST;
     }
 
     /**
-     * The v2 task record, which is the same shape `recordInfo` returns.
+     * The task state the delivery reports, or null for a test delivery or a
+     * state this package does not know.
      *
-     * Null for v1, whose payload is a different, snake_case shape
-     * (`task_id`, `error_code`, `error_message`, `created_at`) — do not read v1
-     * with code written against `TaskRecord`.
-     *
-     * @return array<string,mixed>|null
+     * `task.failed` covers `failed`, `expired` and `canceled`; this tells them
+     * apart.
      */
-    public function taskRecord(): ?array
+    public function state(): ?TaskState
     {
-        if ($this->payloadVersion !== 2) {
-            return null;
-        }
-        $record = $this->payload['data'] ?? null;
+        $state = $this->payload['state'] ?? null;
 
-        return is_array($record) ? $record : null;
+        return is_string($state) ? TaskState::tryFrom($state) : null;
     }
 }
 
 /**
  * Verify a signed webhook delivery.
  *
- * The scheme, from the `onTaskTerminal` callback in openapi.yaml: HMAC-SHA256
- * with the account webhook key over `taskId.timestamp.sha256(raw_body)`, where
- * the digest is lower-case hex and the result is Base64. `taskId` comes from
- * top-level `task_id` for payload v1 and from `data.taskId` for v2.
+ * The scheme: `X-SparkRay-Signature: v1=<hex>`, where `<hex>` is the
+ * lower-case hex HMAC-SHA256, keyed with the webhook secret, of the
+ * `X-SparkRay-Timestamp` value, a dot, and the raw request body. While a
+ * secret is being rotated, `X-SparkRay-Previous-Signature` carries the same
+ * signature made with the other secret; a delivery is accepted when either
+ * header matches. The secret is the account webhook signing key for a task's
+ * `webhookUrl`, or the endpoint's own secret for a registered endpoint.
  *
  * Three ways PHP code gets this wrong, all of which are silent until someone
  * looks for them:
  *
- *  1. **Re-serializing the body.** The digest covers the bytes that arrived.
- *     `json_encode(json_decode($body))` reorders nothing but changes spacing,
- *     escaping and float formatting, and the signature stops matching — or, if
- *     a framework already parsed the body, the raw bytes are gone entirely.
- *     Read `php://input`, keep the string, and hand that exact string here.
+ *  1. **Re-serializing the body.** The signature covers the bytes that
+ *     arrived. `json_encode(json_decode($body))` changes spacing and escaping,
+ *     and the signature stops matching — or, if a framework already parsed the
+ *     body, the raw bytes are gone entirely. Read `php://input`, keep the
+ *     string, and hand that exact string here.
  *  2. **Comparing with `==` or `===`.** String comparison short-circuits on the
  *     first differing byte, which leaks the signature one byte at a time to
- *     anyone who can time the endpoint. `==` is worse still: PHP compares two
- *     numeric strings numerically, so a Base64 value shaped like `0e123` can
- *     equal a different one. {@see hash_equals} is the only correct tool here.
- *  3. **Skipping the timestamp.** A valid signature stays valid forever. Without
- *     a freshness window, a delivery captured once can be replayed for good.
+ *     anyone who can time the endpoint. {@see hash_equals} is the only correct
+ *     tool here.
+ *  3. **Skipping the timestamp.** A valid signature stays valid forever.
+ *     Without a freshness window, a delivery captured once can be replayed for
+ *     good.
  *
- * Deliveries are retried, so the handler must be idempotent regardless: in v2,
- * `request_id` is the stable delivery ID to deduplicate on.
- *
- * This class verifies the scheme used by the per-task `callBackUrl`:
- * `base64(HMAC-SHA256(secret, "taskId.timestamp.hex(sha256(body))"))`. Saying
- * which scheme matters because a second, account-level delivery scheme is
- * planned; when that ships it gets its own verifier rather than extra arguments
- * here, so code written against this class keeps working unchanged.
+ * Deliveries may be repeated, so the handler must be idempotent: deduplicate
+ * on the `X-SparkRay-Delivery` ID.
  */
 final class SparkRayWebhook
 {
-    public const SIGNATURE_HEADER = 'X-Webhook-Signature';
-    public const TIMESTAMP_HEADER = 'X-Webhook-Timestamp';
-    public const PAYLOAD_VERSION_HEADER = 'X-Webhook-Payload-Version';
+    public const SIGNATURE_HEADER = 'X-SparkRay-Signature';
+    public const PREVIOUS_SIGNATURE_HEADER = 'X-SparkRay-Previous-Signature';
+    public const TIMESTAMP_HEADER = 'X-SparkRay-Timestamp';
+    public const DELIVERY_HEADER = 'X-SparkRay-Delivery';
+    public const EVENT_HEADER = 'X-SparkRay-Event';
 
+    public const EVENT_TASK_SUCCEEDED = 'task.succeeded';
+    /** Covers the `failed`, `expired` and `canceled` states; read {@see VerifiedWebhook::state()}. */
+    public const EVENT_TASK_FAILED = 'task.failed';
+    public const EVENT_TEST = 'webhook.test';
+
+    /** A delivery whose timestamp is further than this from now, either way, is refused. */
     public const DEFAULT_TOLERANCE_SECONDS = 300;
     public const DEFAULT_MAX_BODY_BYTES = 1048576;
 
     /**
-     * Build the expected signature. Exposed so tests can forge a valid delivery.
+     * The `X-SparkRay-Signature` value for a body: `v1=` and the lower-case
+     * hex HMAC-SHA256 of `"<timestamp>.<raw body>"`. Exposed so tests can forge
+     * a valid delivery.
      *
      * @param string $timestamp The header value verbatim. It is signed as text,
      *                          so re-formatting it as a number breaks the match.
      */
-    public static function computeSignature(
-        string $taskId,
-        string $timestamp,
-        string $rawBody,
-        string $secret,
-    ): string {
-        $digest = hash('sha256', $rawBody);
-
-        return base64_encode(hash_hmac('sha256', $taskId . '.' . $timestamp . '.' . $digest, $secret, true));
+    public static function computeSignature(string $timestamp, string $rawBody, string $secret): string
+    {
+        return 'v1=' . hash_hmac('sha256', $timestamp . '.' . $rawBody, $secret);
     }
 
     /**
      * Verify a delivery whose parts have already been pulled out of the request.
      *
-     * @param string $rawBody The body exactly as received. Never a re-encoded copy.
+     * Checks, in order: body size, secret, timestamp format, signature header
+     * format, signature (either header), timestamp freshness, then the body
+     * as a JSON object with an `event` (and a `taskId` for `task.*` events).
+     *
+     * @param string      $rawBody           The body exactly as received. Never a re-encoded copy.
+     * @param string      $timestamp         `X-SparkRay-Timestamp`.
+     * @param string      $signature         `X-SparkRay-Signature`.
+     * @param string|null $previousSignature `X-SparkRay-Previous-Signature`, sent only during a secret rotation.
+     * @param string|null $deliveryId        `X-SparkRay-Delivery`, passed through for deduplication.
+     * @param string|null $event             `X-SparkRay-Event`, used only when the body names no event.
      *
      * @throws SparkRayWebhookError on any failure. Respond 400 and do not process.
      */
@@ -3588,12 +3600,17 @@ final class SparkRayWebhook
         string $rawBody,
         string $timestamp,
         string $signature,
-        int $payloadVersion,
         string $secret,
+        ?string $previousSignature = null,
         int $toleranceSeconds = self::DEFAULT_TOLERANCE_SECONDS,
         ?int $now = null,
         int $maxBodyBytes = self::DEFAULT_MAX_BODY_BYTES,
+        ?string $deliveryId = null,
+        ?string $event = null,
     ): VerifiedWebhook {
+        if ($toleranceSeconds < 0) {
+            throw new \InvalidArgumentException('toleranceSeconds must not be negative');
+        }
         if (strlen($rawBody) > $maxBodyBytes) {
             // Measure the length before computing the HMAC, or an oversized body becomes free CPU
             // for whoever sent it.
@@ -3605,34 +3622,33 @@ final class SparkRayWebhook
         if (trim($secret) === '') {
             throw new SparkRayWebhookError('invalid_secret', 'a webhook secret is required');
         }
-        if ($payloadVersion !== 1 && $payloadVersion !== 2) {
-            throw new SparkRayWebhookError(
-                'invalid_payload',
-                sprintf('unsupported payload version "%d"', $payloadVersion),
-            );
-        }
 
         $timestamp = trim($timestamp);
-        if (preg_match('/^\d+$/', $timestamp) !== 1) {
+        if (preg_match('/^\d{1,12}$/', $timestamp) !== 1) {
             throw new SparkRayWebhookError('invalid_timestamp', 'the webhook timestamp must be Unix seconds');
         }
 
-        $payload = json_decode($rawBody, true);
-        if (!is_array($payload) || array_is_list($payload)) {
-            throw new SparkRayWebhookError('invalid_json', 'the webhook body is not a JSON object');
+        $candidates = self::parseSignatures($signature);
+        if ($previousSignature !== null) {
+            $candidates = array_merge($candidates, self::parseSignatures($previousSignature));
+        }
+        if ($candidates === []) {
+            throw new SparkRayWebhookError(
+                'malformed_signature',
+                'the webhook signature header does not carry a v1=<64 hex digits> signature',
+            );
         }
 
-        $taskId = self::extractTaskId($payload, $payloadVersion);
-        if ($taskId === null) {
-            throw new SparkRayWebhookError('invalid_payload', sprintf(
-                'a payload version %d body must carry a task ID at %s',
-                $payloadVersion,
-                $payloadVersion === 1 ? 'task_id' : 'data.taskId',
-            ));
+        $expected = self::computeSignature($timestamp, $rawBody, $secret);
+        $matched = false;
+        foreach ($candidates as $candidate) {
+            // Every candidate is compared, without stopping at the first match, so the time taken
+            // does not depend on which header matched.
+            if (hash_equals($expected, $candidate)) {
+                $matched = true;
+            }
         }
-
-        $expected = self::computeSignature($taskId, $timestamp, $rawBody, $secret);
-        if (!hash_equals($expected, trim($signature))) {
+        if (!$matched) {
             throw new SparkRayWebhookError('invalid_signature', 'the webhook signature does not match');
         }
 
@@ -3640,9 +3656,6 @@ final class SparkRayWebhook
         // a timestamp of unknown origin.
         $seconds = (int) $timestamp;
         $reference = $now ?? time();
-        if ($toleranceSeconds < 0) {
-            throw new \InvalidArgumentException('toleranceSeconds must not be negative');
-        }
         if (abs($reference - $seconds) > $toleranceSeconds) {
             throw new SparkRayWebhookError('stale_timestamp', sprintf(
                 'the webhook timestamp is outside the %d second tolerance window',
@@ -3650,17 +3663,33 @@ final class SparkRayWebhook
             ));
         }
 
-        $deliveryId = null;
-        if ($payloadVersion === 2 && is_string($payload['request_id'] ?? null)) {
-            $deliveryId = $payload['request_id'];
+        $payload = json_decode($rawBody, true);
+        if (!is_array($payload) || array_is_list($payload)) {
+            throw new SparkRayWebhookError('invalid_json', 'the webhook body is not a JSON object');
         }
 
-        return new VerifiedWebhook($payload, $payloadVersion, $taskId, $seconds, $deliveryId);
+        $bodyEvent = $payload['event'] ?? null;
+        $resolvedEvent = is_string($bodyEvent) && $bodyEvent !== ''
+            ? $bodyEvent
+            : ($event !== null && trim($event) !== '' ? trim($event) : null);
+        if ($resolvedEvent === null) {
+            throw new SparkRayWebhookError('invalid_payload', 'the webhook body names no event');
+        }
+        $taskId = is_string($payload['taskId'] ?? null) && $payload['taskId'] !== '' ? $payload['taskId'] : null;
+        if ($taskId === null && str_starts_with($resolvedEvent, 'task.')) {
+            throw new SparkRayWebhookError(
+                'invalid_payload',
+                sprintf('a %s body must carry a taskId', $resolvedEvent),
+            );
+        }
+        $delivery = $deliveryId !== null && trim($deliveryId) !== '' ? trim($deliveryId) : null;
+
+        return new VerifiedWebhook($payload, $resolvedEvent, $taskId, $seconds, $delivery);
     }
 
     /**
      * Verify the delivery currently being served, reading the raw body and the
-     * signature headers from the request itself.
+     * `X-SparkRay-*` headers from the request itself.
      *
      * The body is read from `php://input`, which is the only place the exact
      * delivered bytes exist. It is empty when something upstream already
@@ -3677,7 +3706,7 @@ final class SparkRayWebhook
      *       http_response_code(400);
      *       exit;
      *   }
-     *   // Acknowledge first, then do the slow work: the sender retries on timeout.
+     *   // Acknowledge first, then do the slow work.
      *   http_response_code(200);
      *
      * @param array<string,mixed>|null $server Defaults to `$_SERVER`.
@@ -3688,13 +3717,13 @@ final class SparkRayWebhook
         ?string $rawBody = null,
         int $toleranceSeconds = self::DEFAULT_TOLERANCE_SECONDS,
         int $maxBodyBytes = self::DEFAULT_MAX_BODY_BYTES,
+        ?int $now = null,
     ): VerifiedWebhook {
         $server ??= $_SERVER;
         $body = $rawBody ?? (string) file_get_contents('php://input');
 
         $signature = self::serverHeader($server, self::SIGNATURE_HEADER);
         $timestamp = self::serverHeader($server, self::TIMESTAMP_HEADER);
-        $version = self::serverHeader($server, self::PAYLOAD_VERSION_HEADER);
         foreach ([self::SIGNATURE_HEADER => $signature, self::TIMESTAMP_HEADER => $timestamp] as $name => $value) {
             if ($value === null) {
                 throw new SparkRayWebhookError('missing_header', sprintf('%s is missing', $name));
@@ -3705,17 +3734,36 @@ final class SparkRayWebhook
             rawBody: $body,
             timestamp: (string) $timestamp,
             signature: (string) $signature,
-            // A missing header is treated as 2: v2 is the default for new integrations, and v1
-            // reaches only accounts that explicitly chose it.
-            payloadVersion: $version === null ? 2 : (int) $version,
             secret: $secret,
+            previousSignature: self::serverHeader($server, self::PREVIOUS_SIGNATURE_HEADER),
             toleranceSeconds: $toleranceSeconds,
+            now: $now,
             maxBodyBytes: $maxBodyBytes,
+            deliveryId: self::serverHeader($server, self::DELIVERY_HEADER),
+            event: self::serverHeader($server, self::EVENT_HEADER),
         );
     }
 
     /**
-     * `X-Webhook-Signature` arrives in `$_SERVER` as `HTTP_X_WEBHOOK_SIGNATURE`.
+     * The `v1=` signatures in one header value, hex lower-cased. Entries that
+     * are not `v1=` followed by 64 hex digits are skipped.
+     *
+     * @return list<string>
+     */
+    private static function parseSignatures(string $header): array
+    {
+        $found = [];
+        foreach (preg_split('/[\s,]+/', trim($header)) ?: [] as $part) {
+            if (preg_match('/^v1=([0-9a-fA-F]{64})$/', $part, $match) === 1) {
+                $found[] = 'v1=' . strtolower($match[1]);
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * `X-SparkRay-Signature` arrives in `$_SERVER` as `HTTP_X_SPARKRAY_SIGNATURE`.
      *
      * @param array<string,mixed> $server
      */
@@ -3725,22 +3773,5 @@ final class SparkRayWebhook
         $value = $server[$key] ?? null;
 
         return is_string($value) && $value !== '' ? $value : null;
-    }
-
-    /** @param array<string,mixed> $payload */
-    private static function extractTaskId(array $payload, int $payloadVersion): ?string
-    {
-        if ($payloadVersion === 1) {
-            return is_string($payload['task_id'] ?? null) && $payload['task_id'] !== ''
-                ? $payload['task_id']
-                : null;
-        }
-
-        $data = $payload['data'] ?? null;
-        if (!is_array($data) || !is_string($data['taskId'] ?? null) || $data['taskId'] === '') {
-            return null;
-        }
-
-        return $data['taskId'];
     }
 }

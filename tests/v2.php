@@ -1,8 +1,8 @@
 <?php
 
 /**
- * Tests for the v2 contract: both error dialects, the retry policy, the unified task endpoints,
- * the spend guard and webhook verification. Offline: every response comes from a scripted
+ * Tests for the v2 contract: both error dialects, the retry policy, the unified task endpoints
+ * and the spend guard (webhook verification is in unit.php). Offline: every response comes from a scripted
  * transport, and every fixture is shaped like the contract's own examples.
  */
 

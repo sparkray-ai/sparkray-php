@@ -544,106 +544,186 @@ check('compareUsd survives float-lossy values', SparkRayClient::compareUsd('0.1'
 echo "Webhook\n";
 $secret = 'whsec_test_key';
 $now = 1_758_000_000;
+$ts = (string) $now;
+// A task delivery shaped like the contract's body, as the bytes the sender's encoder wrote them.
+$taskBody = '{"event":"task.succeeded","taskId":"sr_9","model":"m","state":"succeeded","settled":true,'
+    . '"cost":"0.040000000","createdAt":"2026-12-12T10:00:00Z","completedAt":"2026-12-12T10:01:00Z",'
+    . '"output":{"images":["https://cdn.example.com/a.png?x=1&y=2"]}}';
+$sig = SparkRayWebhook::computeSignature($ts, $taskBody, $secret);
+$sign = static fn (string $body, string $key = 'whsec_test_key', ?string $at = null): string
+    => SparkRayWebhook::computeSignature($at ?? $ts, $body, $key);
 
-// v2
-$v2Body = json_encode(['code' => 200, 'msg' => 'success', 'request_id' => 'del_1',
-    'data' => ['taskId' => 'task_9', 'model' => 'm', 'state' => 'succeeded', 'cost' => '0.04', 'settled' => true, 'createdAt' => 'x']]);
-$sig2 = SparkRayWebhook::computeSignature('task_9', (string) $now, $v2Body, $secret);
-$v = SparkRayWebhook::verify($v2Body, (string) $now, $sig2, 2, $secret, now: $now);
-check('v2 verifies', $v->taskId === 'task_9' && $v->payloadVersion === 2);
-check('v2 delivery id is request_id', $v->deliveryId === 'del_1');
-check('v2 state()', $v->state() === TaskState::Succeeded);
-check('v2 taskRecord()', ($v->taskRecord()['model'] ?? null) === 'm');
+/** The reason a verification was refused with, or 'accepted'. */
+function webhookRefusal(callable $verify): string
+{
+    try {
+        $verify();
 
-// v1
-$v1Body = json_encode(['task_id' => 'task_9', 'model' => 'm', 'state' => 'failed',
-    'error_code' => 'content_rejected', 'cost' => '0', 'created_at' => 'x']);
-$sig1 = SparkRayWebhook::computeSignature('task_9', (string) $now, $v1Body, $secret);
-$v1 = SparkRayWebhook::verify($v1Body, (string) $now, $sig1, 1, $secret, now: $now);
-check('v1 verifies from top-level task_id', $v1->taskId === 'task_9' && $v1->payloadVersion === 1);
-check('v1 state()', $v1->state() === TaskState::Failed);
-check('v1 taskRecord() is null', $v1->taskRecord() === null);
-check('v1 has no delivery id', $v1->deliveryId === null);
-
-// Reading the wrong version means no taskId.
-try { SparkRayWebhook::verify($v1Body, (string) $now, $sig1, 2, $secret, now: $now); check('v1 body read as v2 is rejected', false); }
-catch (SparkRayWebhookError $e) { check('v1 body read as v2 is rejected', $e->reason === 'invalid_payload'); }
-
-// A tampered body.
-$tampered = str_replace('succeeded', 'failed___', $v2Body);
-try { SparkRayWebhook::verify($tampered, (string) $now, $sig2, 2, $secret, now: $now); check('tampered body rejected', false); }
-catch (SparkRayWebhookError $e) { check('tampered body rejected', $e->reason === 'invalid_signature'); }
-
-// A re-serialised body - the most common PHP mistake. In a real delivery the body is the bytes the
-// server's encoder produced; re-encoding in PHP changes the escaping (here / becomes \/) and the
-// digest stops matching immediately.
-$wireBody = '{"code":200,"msg":"success","request_id":"del_2","data":{"taskId":"task_9",'
-    . '"state":"succeeded","output":{"assets":[{"url":"https://cdn.example.com/a.png?x=1&y=2"}]}}}';
-$wireSig = SparkRayWebhook::computeSignature('task_9', (string) $now, $wireBody, $secret);
-check('a wire-shaped body verifies as delivered',
-    SparkRayWebhook::verify($wireBody, (string) $now, $wireSig, 2, $secret, now: $now)->taskId === 'task_9');
-$reencoded = json_encode(json_decode($wireBody, true));
-check('re-encoding really does change the bytes', $reencoded !== $wireBody);
-try { SparkRayWebhook::verify($reencoded, (string) $now, $wireSig, 2, $secret, now: $now); check('re-encoded body rejected', false); }
-catch (SparkRayWebhookError $e) { check('re-encoded body rejected', $e->reason === 'invalid_signature'); }
-
-// The wrong secret.
-try { SparkRayWebhook::verify($v2Body, (string) $now, $sig2, 2, 'other', now: $now); check('wrong secret rejected', false); }
-catch (SparkRayWebhookError $e) { check('wrong secret rejected', $e->reason === 'invalid_signature'); }
-
-// A stale timestamp.
-$old = $now - 4000;
-$sigOld = SparkRayWebhook::computeSignature('task_9', (string) $old, $v2Body, $secret);
-try { SparkRayWebhook::verify($v2Body, (string) $old, $sigOld, 2, $secret, now: $now); check('stale timestamp rejected', false); }
-catch (SparkRayWebhookError $e) { check('stale timestamp rejected', $e->reason === 'stale_timestamp'); }
-$v = SparkRayWebhook::verify($v2Body, (string) $old, $sigOld, 2, $secret, toleranceSeconds: 5000, now: $now);
-check('a wider tolerance accepts it', $v->taskId === 'task_9');
-
-// A future timestamp is outside the window too.
-$future = $now + 4000;
-$sigF = SparkRayWebhook::computeSignature('task_9', (string) $future, $v2Body, $secret);
-try { SparkRayWebhook::verify($v2Body, (string) $future, $sigF, 2, $secret, now: $now); check('future timestamp rejected', false); }
-catch (SparkRayWebhookError $e) { check('future timestamp rejected', $e->reason === 'stale_timestamp'); }
-
-// Malformed input.
-foreach ([['not-a-number', 'invalid_timestamp'], ['', 'invalid_timestamp']] as [$ts, $reason]) {
-    try { SparkRayWebhook::verify($v2Body, $ts, $sig2, 2, $secret, now: $now); check("timestamp '$ts' rejected", false); }
-    catch (SparkRayWebhookError $e) { check("timestamp '$ts' rejected", $e->reason === $reason, $e->reason); }
+        return 'accepted';
+    } catch (SparkRayWebhookError $e) {
+        return $e->reason;
+    }
 }
-try { SparkRayWebhook::verify('not json', (string) $now, $sig2, 2, $secret, now: $now); check('non-JSON body rejected', false); }
-catch (SparkRayWebhookError $e) { check('non-JSON body rejected', $e->reason === 'invalid_json'); }
-try { SparkRayWebhook::verify('[1,2,3]', (string) $now, $sig2, 2, $secret, now: $now); check('JSON array body rejected', false); }
-catch (SparkRayWebhookError $e) { check('JSON array body rejected', $e->reason === 'invalid_json'); }
-try { SparkRayWebhook::verify($v2Body, (string) $now, $sig2, 2, '  ', now: $now); check('blank secret rejected', false); }
-catch (SparkRayWebhookError $e) { check('blank secret rejected', $e->reason === 'invalid_secret'); }
-try { SparkRayWebhook::verify(str_repeat('x', 2_000_000), (string) $now, $sig2, 2, $secret, now: $now); check('oversized body rejected before HMAC', false); }
-catch (SparkRayWebhookError $e) { check('oversized body rejected before HMAC', $e->reason === 'body_too_large'); }
-try { SparkRayWebhook::verify($v2Body, (string) $now, $sig2, 7, $secret, now: $now); check('unknown payload version rejected', false); }
-catch (SparkRayWebhookError $e) { check('unknown payload version rejected', $e->reason === 'invalid_payload'); }
 
-// Surrounding whitespace in the headers is tolerated.
-$v = SparkRayWebhook::verify($v2Body, ' ' . $now . ' ', "  $sig2  ", 2, $secret, now: $now);
-check('surrounding whitespace in headers tolerated', $v->taskId === 'task_9');
+// The scheme itself, spelled out independently of computeSignature.
+check('the signature is v1= and the lower-case hex HMAC-SHA256 of "<timestamp>.<raw body>"',
+    $sig === 'v1=' . hash_hmac('sha256', $ts . '.' . $taskBody, $secret), $sig);
+check('the signature is v1= and 64 lower-case hex digits', preg_match('/^v1=[0-9a-f]{64}$/', $sig) === 1, $sig);
+check('the header names are the contract\'s',
+    SparkRayWebhook::SIGNATURE_HEADER === 'X-SparkRay-Signature'
+    && SparkRayWebhook::PREVIOUS_SIGNATURE_HEADER === 'X-SparkRay-Previous-Signature'
+    && SparkRayWebhook::TIMESTAMP_HEADER === 'X-SparkRay-Timestamp'
+    && SparkRayWebhook::DELIVERY_HEADER === 'X-SparkRay-Delivery'
+    && SparkRayWebhook::EVENT_HEADER === 'X-SparkRay-Event');
+check('the events are the contract\'s',
+    SparkRayWebhook::EVENT_TASK_SUCCEEDED === 'task.succeeded' && SparkRayWebhook::EVENT_TASK_FAILED === 'task.failed'
+    && SparkRayWebhook::EVENT_TEST === 'webhook.test');
+check('the default tolerance is 300 s', SparkRayWebhook::DEFAULT_TOLERANCE_SECONDS === 300);
+check('the payload-version concept is gone',
+    !defined(SparkRayWebhook::class . '::PAYLOAD_VERSION_HEADER') && !property_exists('SparkRay\\VerifiedWebhook', 'payloadVersion'));
 
-// verifyRequest reads from $_SERVER.
+// Valid.
+$v = SparkRayWebhook::verify($taskBody, $ts, $sig, $secret, now: $now, deliveryId: 'dlv_1');
+check('a valid delivery verifies', $v->event === 'task.succeeded' && $v->taskId === 'sr_9' && $v->timestamp === $now);
+check('the delivery ID is kept for deduplication', $v->deliveryId === 'dlv_1');
+check('state() reads the reported state', $v->state() === TaskState::Succeeded);
+check('a task delivery is not a test', !$v->isTest());
+check('the payload is passed through as delivered', $v->payload === json_decode($taskBody, true));
+$failedBody = '{"event":"task.failed","taskId":"sr_8","model":"m","state":"expired","settled":true,"cost":"0",'
+    . '"createdAt":"2026-12-12T10:00:00Z","errorCode":"timeout"}';
+$v = SparkRayWebhook::verify($failedBody, $ts, $sign($failedBody), $secret, now: $now);
+check('task.failed reports which terminal state it covers',
+    $v->event === SparkRayWebhook::EVENT_TASK_FAILED && $v->state() === TaskState::Expired);
+
+// Previous signature only: during a rotation, the receiver may still hold the old secret.
+$v = SparkRayWebhook::verify($taskBody, $ts, $sign($taskBody, 'whsec_new_key'), 'whsec_old_key',
+    previousSignature: $sign($taskBody, 'whsec_old_key'), now: $now);
+check('a delivery matching only the previous signature is accepted', $v->taskId === 'sr_9');
+check('a delivery matching only the current signature is accepted', webhookRefusal(
+    fn () => SparkRayWebhook::verify($taskBody, $ts, $sig, $secret, previousSignature: $sign($taskBody, 'whsec_old_key'), now: $now),
+) === 'accepted');
+check('a delivery matching neither header is refused', webhookRefusal(
+    fn () => SparkRayWebhook::verify($taskBody, $ts, $sign($taskBody, 'a'), $secret, previousSignature: $sign($taskBody, 'b'), now: $now),
+) === 'invalid_signature');
+
+// Wrong signature.
+check('a signature made with another secret is refused', webhookRefusal(
+    fn () => SparkRayWebhook::verify($taskBody, $ts, $sign($taskBody, 'other'), $secret, now: $now),
+) === 'invalid_signature');
+check('the wrong secret on our side is refused', webhookRefusal(
+    fn () => SparkRayWebhook::verify($taskBody, $ts, $sig, 'other', now: $now),
+) === 'invalid_signature');
+check('a signature does not carry over to another timestamp', webhookRefusal(
+    fn () => SparkRayWebhook::verify($taskBody, (string) ($now + 1), $sig, $secret, now: $now),
+) === 'invalid_signature');
+
+// Stale timestamp: 300 s either way is the edge.
+foreach ([[-301, 'stale_timestamp'], [-300, 'accepted'], [300, 'accepted'], [301, 'stale_timestamp'], [-4000, 'stale_timestamp']] as [$offset, $expected]) {
+    $at = (string) ($now + $offset);
+    check("a timestamp {$offset} s from now is $expected", webhookRefusal(
+        fn () => SparkRayWebhook::verify($taskBody, $at, $sign($taskBody, 'whsec_test_key', $at), $secret, now: $now),
+    ) === $expected);
+}
+$at = (string) ($now - 4000);
+check('a wider tolerance accepts an older delivery', webhookRefusal(
+    fn () => SparkRayWebhook::verify($taskBody, $at, $sign($taskBody, 'whsec_test_key', $at), $secret, toleranceSeconds: 5000, now: $now),
+) === 'accepted');
+try {
+    SparkRayWebhook::verify($taskBody, $ts, $sig, $secret, toleranceSeconds: -1, now: $now);
+    check('a negative tolerance is refused as a programming error', false);
+} catch (InvalidArgumentException) {
+    check('a negative tolerance is refused as a programming error', true);
+}
+
+// Missing header: verifyRequest reads the X-SparkRay-* headers from $_SERVER.
 $server = [
-    'HTTP_X_WEBHOOK_SIGNATURE' => $sig2,
-    'HTTP_X_WEBHOOK_TIMESTAMP' => (string) $now,
-    'HTTP_X_WEBHOOK_PAYLOAD_VERSION' => '2',
+    'HTTP_X_SPARKRAY_SIGNATURE' => $sig,
+    'HTTP_X_SPARKRAY_TIMESTAMP' => $ts,
+    'HTTP_X_SPARKRAY_DELIVERY' => 'dlv_2',
+    'HTTP_X_SPARKRAY_EVENT' => 'task.succeeded',
 ];
-$v = SparkRayWebhook::verifyRequest($secret, $server, $v2Body, toleranceSeconds: 10_000_000_000);
-check('verifyRequest reads HTTP_X_WEBHOOK_* from $_SERVER', $v->taskId === 'task_9');
-unset($server['HTTP_X_WEBHOOK_PAYLOAD_VERSION']);
-$v = SparkRayWebhook::verifyRequest($secret, $server, $v2Body, toleranceSeconds: 10_000_000_000);
-check('missing version header defaults to v2', $v->payloadVersion === 2);
-unset($server['HTTP_X_WEBHOOK_SIGNATURE']);
-try { SparkRayWebhook::verifyRequest($secret, $server, $v2Body); check('missing signature header rejected', false); }
-catch (SparkRayWebhookError $e) { check('missing signature header rejected', $e->reason === 'missing_header'); }
+$v = SparkRayWebhook::verifyRequest($secret, $server, $taskBody, now: $now);
+check('verifyRequest reads the X-SparkRay-* headers from $_SERVER', $v->taskId === 'sr_9' && $v->deliveryId === 'dlv_2');
+$rotating = $server;
+$rotating['HTTP_X_SPARKRAY_SIGNATURE'] = $sign($taskBody, 'whsec_new_key');
+$rotating['HTTP_X_SPARKRAY_PREVIOUS_SIGNATURE'] = $sig;
+check('verifyRequest reads X-SparkRay-Previous-Signature', webhookRefusal(
+    fn () => SparkRayWebhook::verifyRequest($secret, $rotating, $taskBody, now: $now),
+) === 'accepted');
+foreach (['HTTP_X_SPARKRAY_SIGNATURE', 'HTTP_X_SPARKRAY_TIMESTAMP'] as $missing) {
+    $partial = $server;
+    unset($partial[$missing]);
+    check("a delivery without $missing is refused", webhookRefusal(
+        fn () => SparkRayWebhook::verifyRequest($secret, $partial, $taskBody, now: $now),
+    ) === 'missing_header');
+}
+$onlyPrevious = $server;
+unset($onlyPrevious['HTTP_X_SPARKRAY_SIGNATURE']);
+$onlyPrevious['HTTP_X_SPARKRAY_PREVIOUS_SIGNATURE'] = $sig;
+check('a previous signature without the current header is refused', webhookRefusal(
+    fn () => SparkRayWebhook::verifyRequest($secret, $onlyPrevious, $taskBody, now: $now),
+) === 'missing_header');
 
-// The signature's shape: Base64 over HMAC-SHA256.
-$expected = base64_encode(hash_hmac('sha256', 'task_9.' . $now . '.' . hash('sha256', $v2Body), $secret, true));
-check('signature is base64(hmac_sha256(taskId.timestamp.hex_sha256(body)))', $sig2 === $expected);
-check('signature decodes to 32 bytes', strlen((string) base64_decode($sig2, true)) === 32);
+// Malformed header.
+$hex = substr($sig, 3);
+foreach (['sha256=' . $hex, $hex, 'v1=xyz', 'v1=' . substr($hex, 1), 'v2=' . $hex, 'v1=' . $hex . 'aa', ' '] as $malformed) {
+    check('a malformed signature header is refused: ' . json_encode($malformed), webhookRefusal(
+        fn () => SparkRayWebhook::verify($taskBody, $ts, $malformed, $secret, now: $now),
+    ) === 'malformed_signature');
+}
+check('upper-case hex is accepted', webhookRefusal(
+    fn () => SparkRayWebhook::verify($taskBody, $ts, 'v1=' . strtoupper($hex), $secret, now: $now),
+) === 'accepted');
+check('surrounding whitespace in the headers is tolerated', webhookRefusal(
+    fn () => SparkRayWebhook::verify($taskBody, " $ts ", "  $sig  ", $secret, now: $now),
+) === 'accepted');
+foreach (['not-a-number', '', '-5', '1.5', '17580000000000'] as $badTimestamp) {
+    check('timestamp ' . json_encode($badTimestamp) . ' is refused', webhookRefusal(
+        fn () => SparkRayWebhook::verify($taskBody, $badTimestamp, $sig, $secret, now: $now),
+    ) === 'invalid_timestamp');
+}
+
+// Raw-body sensitivity: the most common PHP mistake is verifying a re-encoded copy. Re-encoding in
+// PHP escapes "/" as "\/", so the bytes change and the signature stops matching.
+$reencoded = json_encode(json_decode($taskBody, true));
+check('re-encoding really does change the bytes', $reencoded !== $taskBody);
+check('a re-encoded body is refused', webhookRefusal(
+    fn () => SparkRayWebhook::verify((string) $reencoded, $ts, $sig, $secret, now: $now),
+) === 'invalid_signature');
+check('one changed byte is refused', webhookRefusal(
+    fn () => SparkRayWebhook::verify(str_replace('"sr_9"', '"sr_7"', $taskBody), $ts, $sig, $secret, now: $now),
+) === 'invalid_signature');
+check('a trailing newline is refused', webhookRefusal(
+    fn () => SparkRayWebhook::verify($taskBody . "\n", $ts, $sig, $secret, now: $now),
+) === 'invalid_signature');
+
+// Test event.
+$testBody = '{"event":"webhook.test","test":true,"version":1}';
+$v = SparkRayWebhook::verify($testBody, $ts, $sign($testBody), $secret, now: $now);
+check('the webhook.test delivery verifies', $v->isTest() && $v->event === 'webhook.test' && $v->taskId === null);
+check('the test delivery has no task state', $v->state() === null);
+check('the test body is passed through as delivered', $v->payload === ['event' => 'webhook.test', 'test' => true, 'version' => 1]);
+
+// Bodies that are signed but unusable, and the remaining guards.
+foreach ([
+    'a body that is not JSON' => ['not json', 'invalid_json'],
+    'a JSON array' => ['[1,2,3]', 'invalid_json'],
+    'a body without an event' => ['{"taskId":"sr_1","state":"succeeded"}', 'invalid_payload'],
+    'a task event without a taskId' => ['{"event":"task.succeeded","state":"succeeded"}', 'invalid_payload'],
+] as $label => [$body, $expected]) {
+    check("$label is refused as $expected", webhookRefusal(
+        fn () => SparkRayWebhook::verify($body, $ts, $sign($body), $secret, now: $now),
+    ) === $expected);
+}
+$noEventBody = '{"taskId":"sr_1","state":"succeeded"}';
+$v = SparkRayWebhook::verify($noEventBody, $ts, $sign($noEventBody), $secret, now: $now, event: 'task.succeeded');
+check('the X-SparkRay-Event header fills in an event the body lacks', $v->event === 'task.succeeded');
+check('a blank secret is refused', webhookRefusal(
+    fn () => SparkRayWebhook::verify($taskBody, $ts, $sig, '  ', now: $now),
+) === 'invalid_secret');
+check('an oversized body is refused before any HMAC', webhookRefusal(
+    fn () => SparkRayWebhook::verify(str_repeat('x', 2_000_000), $ts, $sig, $secret, now: $now),
+) === 'body_too_large');
 
 /* -- 13.5 Account, usage and task history ---------------------------- */
 echo "account and history\n";
