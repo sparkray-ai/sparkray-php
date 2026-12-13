@@ -178,7 +178,7 @@ enum UploadContentType: string
     case Markdown = 'text/markdown';
     case Lora = 'application/octet-stream';
 
-    /** LoRA weights have a ceiling of their own: 2 GiB, the `bytes` maximum of the request schema. */
+    /** The local sanity ceiling for LoRA weights, 2 GiB. The ticket's `maxBytes` is what the server enforces. */
     public const MAX_LORA_BYTES = 2 * 1024 * 1024 * 1024;
 
     /** File extensions this client can map on its own. */
@@ -229,15 +229,14 @@ enum UploadContentType: string
     }
 
     /**
-     * Per-type ceiling, from the `createUploadUrl` description: 10 MiB for
-     * images, 90 MiB for supported audio and video, and the same 90 MiB for
-     * documents. Audio and video additionally must be at most 600 seconds,
-     * which only the server can measure. LoRA weights get 2 GiB, which is also
-     * the `bytes` maximum of the request schema.
+     * Per-type local ceiling, carried over from 0.1: 10 MiB for images, 90 MiB
+     * for audio, video and documents, and 2 GiB for LoRA weights. The pinned
+     * contract states no per-type limit (its request schema caps `bytes` at
+     * 104857600), so these only catch an obviously oversized file early.
      *
      * A LoRA file that size can outlast the default ten-minute upload timeout
      * on an ordinary uplink; raise `uploadTimeoutSeconds` on the client for big
-     * ones. The ticket itself stays valid for two hours.
+     * ones. The ticket's `expiresAt` says when the upload URL stops working.
      *
      * This is a local sanity check. The ticket's own `maxBytes` is what the
      * server will enforce, and {@see SparkRayClient::uploadBytes()} checks that too.
@@ -2128,10 +2127,10 @@ final class SparkRayClient
      * headers, expiresAt, maxBytes}`.
      *
      * `bytes` must be the exact length that will be PUT. The commit step
-     * compares it, and a mismatch is business code `40003`.
+     * compares it, and a mismatch answers 409.
      *
-     * LoRA weights ({@see UploadContentType::Lora}) may be up to 2 GiB, and
-     * their ticket stays valid for two hours.
+     * LoRA weights ({@see UploadContentType::Lora}) get a local ceiling of
+     * their own; the ticket's `maxBytes` is what the server enforces.
      *
      * Not marked retryable: each call issues a new ticket, so a blind retry
      * quietly leaves an abandoned one behind.
@@ -2176,12 +2175,13 @@ final class SparkRayClient
      * input field; for LoRA weights, in `loras[].path`. The ticket's `key` is
      * only a compatibility alias and is not usable before this call succeeds.
      *
-     * The URI lasts one day. To keep a file longer, save it to the asset
-     * library with `$client->assets->create(source: 'upload', fileId: ...)`,
+     * Uploads are temporary, at most 24 hours. To keep a file longer, save it
+     * to the asset library with `$client->assets->create(source: 'upload', fileId: ...)`,
      * or upload and save in one call with `$client->assets->uploadFile()`.
      *
-     * Business code `40003` here means the bytes did not match the ticket;
-     * request a new ticket and upload again rather than retrying the commit.
+     * A 409 here means the uploaded bytes did not match the ticket (size or
+     * content type); request a new ticket and upload again rather than
+     * retrying the commit.
      * Repeating a successful commit is idempotent, so this call is retryable.
      *
      * @return array<string,mixed>
@@ -2253,7 +2253,7 @@ final class SparkRayClient
      *     goes through the raw transport instead of {@see self::request()}.
      *  3. **No automatic retry.** The body stream has been consumed by the time
      *     a failure is visible; retrying would upload zero bytes and turn a
-     *     clear storage error into `40003` at commit time. Retry the whole
+     *     clear storage error into a 409 at commit time. Retry the whole
      *     three-step flow from a fresh ticket instead.
      *
      * @param array<string,mixed> $ticket
