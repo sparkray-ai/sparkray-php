@@ -2428,7 +2428,8 @@ final class SparkRayClient
     /**
      * The `User-Agent` this client sends, resolved once per process.
      *
-     * `sparkray-php/1.4.0` when Composer installed the package, and a bare
+     * `sparkray-php/v0.2.0` when Composer installed the package from that tag
+     * (a branch install reports its branch, such as `dev-main`), and a bare
      * `sparkray-php` when it did not. The version is never written down twice:
      * it is read from the install metadata Composer derives from the git tag,
      * so it either reports the release the caller actually has or says nothing.

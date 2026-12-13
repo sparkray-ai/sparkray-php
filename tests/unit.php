@@ -1384,7 +1384,8 @@ $realProperties = array_map(
 check('every exception property the README names really exists',
     ($namedProperties[1] ?? []) !== [] && array_diff($namedProperties[1], $realProperties) === [],
     'README: ' . implode(',', $namedProperties[1] ?? []) . ' - actual: ' . implode(',', $realProperties));
-foreach ([40003, 40004, 40310, 409, 40901, 503, 50301, 50302] as $documentedCode) {
+// The business codes of the contract's envelope dialect; the retired 0.1 codes are covered by section 15.
+foreach ([40004, 40201, 40202, 40301, 40302, 40901, 42901] as $documentedCode) {
     check("the README error table lists $documentedCode", str_contains($readme, '| `' . $documentedCode . '` |'));
 }
 // Every asset library call in the README examples and the method table must name a real method and

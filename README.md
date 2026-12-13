@@ -10,332 +10,403 @@
 
 ---
 
-Direct USD pay-as-you-go: every request is metered and billed in US dollars. Media generation is
-asynchronous and can be quoted for free before you spend.
+SparkRay is direct USD pay-as-you-go: every request is metered and billed in US dollars. Media
+generation is asynchronous — you quote a request for free, create the task (this is the paid step),
+then wait for it or receive a webhook, and read the result.
+
+This package wraps that workflow for PHP 8.1+: model catalogue, free quotes with a fail-closed spend
+guard, task creation and polling, uploads, the asset library, balance and usage, typed errors with a
+bounded retry policy, and webhook signature verification. It is a single file with no library
+dependencies.
+
+## Install
+
+The package is not on a public registry yet. Install it from the GitHub repository:
 
 ```bash
-composer require sparkray/sparkray-php
+composer config repositories.sparkray-php vcs https://github.com/sparkray-ai/sparkray-php
+composer require sparkray/sparkray-php:dev-main
 ```
 
-Requires PHP 8.1+, `ext-json` and `ext-hash`. **No library dependencies** — `ext-curl` is used when
-present, otherwise it falls back to the `https://` stream wrapper.
+Or skip Composer entirely — the client is one file:
 
-## Generate something
+```bash
+git clone https://github.com/sparkray-ai/sparkray-php
+```
+
+```php
+require_once __DIR__ . '/sparkray-php/src/SparkRayClient.php';
+```
+
+After the first registry release, `composer require sparkray/sparkray-php` will work as well.
+
+Requires PHP 8.1+, `ext-json` and `ext-hash`. `ext-curl` is used when present; otherwise the client
+falls back to the `https://` stream wrapper.
+
+The client reads the API key from the environment and from nowhere else:
+
+```bash
+export SPARKRAY_API_KEY="sk-sr-..."
+```
+
+## 1. Check the connection (free, read-only)
 
 ```php
 use SparkRay\SparkRayClient;
 
-$client = new SparkRayClient();                 // reads SPARKRAY_API_KEY from the environment
+$client = new SparkRayClient();                      // reads SPARKRAY_API_KEY
 
-$quote = $client->quote('MODEL_ID_FROM_CATALOG', ['prompt' => 'a lantern in fog']);
-printf("at most %s\n", $quote['maxCharge']); // decide before you spend
-
-$task = $client->createTask(
-    model: $quote['model'],
-    input: ['prompt' => 'a lantern in fog'],
-    idempotencyKey: SparkRayClient::idempotencyKey(),
-    quoteId: $quote['quoteId'],
-    expectedCost: $quote['estimatedCost'],
-);
-
-$final = $client->waitForTerminal($task['taskId']);
-foreach (SparkRayClient::readyAssets($final) as $asset) {
-    echo $asset['url'], "\n";
+$catalogue = $client->listModels(modality: 'image');
+foreach ($catalogue['items'] as $model) {
+    echo $model['model'], "\n";
 }
+
+$detail = $client->getModel('MODEL_ID_FROM_CATALOG'); // includes its inputSchema
 ```
 
-Every call returns the decoded `data` of the response envelope as a plain associative array, so
-read it with `$quote['maxCharge']`, not `$quote->maxCharge`.
+Reading the catalogue needs no key permission and costs nothing, so it is the first call to make with
+a new key. Take model IDs from it rather than hard-coding them, and build each request's `input` from
+that model's `inputSchema` — every model has its own fields.
 
-Build the input from that model's own `inputSchema` — every model has different fields, and
-`listModels()` returns them.
+Every call returns the decoded response as a plain associative array: `$quote['amountUsd']`, never
+`$quote->amountUsd`.
 
-## Skip the first poll
-
-`waitSeconds` holds the connection open until the task finishes, so a short job needs no polling
-loop at all. **It does not promise a finished task.** If the budget runs out you get the ordinary
-accepted response instead — same shape, different `state` — so branch on the state, never on the
-fact that you passed the parameter:
+## 2. Quote (free)
 
 ```php
-$submitted = $client->createTask(
-    model: 'MODEL_ID_FROM_CATALOG',
-    input: ['prompt' => 'a lantern in fog'],
-    idempotencyKey: SparkRayClient::idempotencyKey(),
-    waitSeconds: 30,
-);
+use SparkRay\SparkRayClient;
 
-if (!SparkRayClient::isTerminal($submitted)) {
-    $submitted = $client->waitForTerminal($submitted['taskId']);
+$input = ['prompt' => 'a lantern in fog'];
+$quote = $client->quote('MODEL_ID_FROM_CATALOG', $input);
+echo $quote['amountUsd'], " USD\n";                  // what this exact input would reserve
+
+// The spend guard every paid run applies; throws when the run would not be allowed.
+$check = SparkRayClient::checkQuote($quote, maxCostUsd: '0.50');
+echo $check->expectedCost, "\n";
+```
+
+A quote is an estimate, not a locked price. It reserves nothing and creates nothing. `amountUsd` is a
+decimal USD string; some models add `maxAmountUsd`, the worst case. `checkQuote()` is the spend guard:
+
+- a quote is usable only when `amountUsd` (or `amount`) parses as a decimal above zero — anything else
+  throws `SparkRayQuoteUnusableError`, and a missing amount is never read as zero;
+- the worst case is `max(amountUsd, maxAmountUsd)`, and a worst case above your ceiling throws
+  `SparkRayBudgetExceededError`;
+- the returned `expectedCost` is the quoted amount exactly as sent, ready for the create.
+
+## 3. Run it (paid, opt-in)
+
+```php
+$task = $client->run('MODEL_ID_FROM_CATALOG', $input, maxCostUsd: '0.50');
+```
+
+`run()` quotes, applies the spend guard, creates the task with `expectedCost` set to the quoted
+amount, and waits for the result. There is no parameter that skips the price check. If the price rose
+between the quote and the create, the server refuses with 409 and `run()` throws
+`SparkRayPriceChangedError` — nothing was created, and nothing is resubmitted for you. Pass
+`wait: false` to get the accepted task back instead of waiting.
+
+The same flow, step by step:
+
+```php
+use SparkRay\SparkRayClient;
+
+$idempotencyKey = SparkRayClient::idempotencyKey();  // keep it with the request
+$check = SparkRayClient::checkQuote($client->quote($model, $input), maxCostUsd: '0.50');
+
+$accepted = $client->createTask(
+    model: $model,
+    input: $input,
+    idempotencyKey: $idempotencyKey,
+    expectedCost: $check->expectedCost,
+    webhookUrl: 'https://example.com/hooks/sparkray',  // optional, public HTTPS only
+);
+$task = $client->waitForTerminal($accepted['taskId'], raiseOnFailure: true);
+```
+
+`createTask()` answers HTTP 202 with a top-level `taskId`; its `estimatedCost` is the amount reserved,
+not the final charge. Every create carries an `Idempotency-Key` (one is generated when you pass none),
+and the client's own retries reuse it. If you resend after an uncertain outcome, resend under the same
+key: the same key with the same request returns the original task instead of creating a second one.
+A changed request needs a new key.
+
+`examples/run-example.php` is this flow as a script; it only quotes unless you pass both `--max-cost`
+and `--pay`.
+
+## 4. Read the result
+
+```php
+use SparkRay\SparkRayClient;
+
+$text = SparkRayClient::outputText($task);           // null when the task produced no text
+foreach (SparkRayClient::readyAssets($task) as $asset) {
+    echo $asset['url'], "\n";                        // signed and short-lived: use it, never store or log it
+}
+$output = $task['output'] ?? null;                   // the full, model-specific output
+```
+
+The task record carries `state`, `cost`, `settled`, `contentState` and, while outputs are retained,
+`output`. The shape of `output` is model-specific: result lists commonly sit under a key such as
+`assets`, `images`, `videos` or `audios`. `readyAssets()` reads `output.assets`; for any other shape,
+read `$task['output']` directly. `createDownloadUrl($taskId, $key)` mints a fresh short-lived link for
+an output that is still retained.
+
+`cost` is the amount reserved while `settled` is false, and the final charge once `settled` is true.
+Terminal and downloadable are separate facts: a finished task whose content was purged has
+`contentState: purged` and no `output`.
+
+### Waiting
+
+`waitForTerminal()` polls `GET /v1/tasks/{id}` from about two seconds, backing off to five, until the
+state is `succeeded`, `failed`, `expired` or `canceled`. Without `timeoutSeconds` it waits until the
+task's `deadlineAt` plus 60 seconds. Transient poll errors are retried inside that budget.
+
+- Running out of time throws `SparkRayWaitTimeoutError`, whose `$taskId` names the task. The task keeps
+  running and is billed normally: resume polling with that ID, never resubmit.
+- `errorCode: review_pending` on a task that is not terminal means the submission is being verified.
+  The task exists; keep polling. `SparkRayClient::isReviewPending($task)` tells you when that is the case.
+- With `raiseOnFailure: true`, `failed`, `expired` and `canceled` throw `SparkRayTaskFailedError`
+  exposing `$taskId`, `$state`, `$errorCode`, `$errorMessage`, `$settled` and `$cost`. Without it the
+  record is returned and you branch on `state`.
+
+For anything long, prefer a webhook to a PHP worker blocked in a polling loop.
+
+## Errors and retries
+
+Every failure of an API call is a `SparkRayError` carrying `$status`, `$errorCode`, `$errorType`, `$businessCode`, `$reason`, `$requestId` and `$retryAfterSeconds`.
+
+The API answers in two dialects and both end up there: `/v1/*` errors carry a string `$errorCode`
+and `$errorType`; `/api/v1/*` envelopes carry a numeric `$businessCode` (which is not the HTTP status)
+and, sometimes, a machine-readable `$reason`. `$requestId` is what support needs. Branch on the class
+or the codes, never on the message.
+
+| Code | Class | What to do |
+| --- | --- | --- |
+| `40004` | `SparkRayInvalidRequestError` | this parameter combination is not supported; change the named parameter |
+| `40201` | `SparkRayInsufficientBalanceError` | top up, then resubmit |
+| `40202` | `SparkRaySpendCapExceededError` | a key or workspace spend cap is reached; raise it or wait for the window |
+| `40301` | `SparkRayModelNotAllowedError` | widen the key's model scope |
+| `40302` | `SparkRayIpNotAllowedError` | call from an allowed address |
+| `40901` | `SparkRayPriceChangedError` | nothing was created; quote again and decide |
+| `42901` | `SparkRayConcurrencyLimitError` | too many active tasks; wait for a running one to finish |
+
+The same classes are used for the `/v1/*` dialect, where they are recognised from the status and the
+message. By HTTP status: 401 `SparkRayAuthenticationError`, 403 `SparkRayPermissionError` (the key lacks a
+permission for the route, or the caller IP is not allowed — topping up does not help), 404 `SparkRayNotFoundError`, 409
+`SparkRayConflictError` (or `SparkRayIdempotencyConflictError` when a key was reused for a different
+request), 410 `SparkRayGoneError`, 429 `SparkRayRateLimitError`, 5xx `SparkRayServerError` (or
+`SparkRayPricingUnavailableError` when a quote or create answers 503). No HTTP response at all is a
+`SparkRayTransportError`; a local deadline is a `SparkRayTimeoutError`.
+
+Envelope errors may carry one of these `$reason` values: `ASSET_UNAVAILABLE`, `CONFLICT`,
+`INVALID_FILTER`, `LIBRARY_FULL`, `QUOTE_REQUIRED`, `RETRY_IN_BATCH` and `RETRY_UNAVAILABLE`. The
+`AssetErrorReason` enum lists them; `$reason` keeps any other value the server sends unchanged, so keep
+a default branch.
+
+```php
+use SparkRay\SparkRayError;
+use SparkRay\SparkRayInsufficientBalanceError;
+use SparkRay\SparkRayPriceChangedError;
+
+try {
+    $task = $client->run($model, $input, maxCostUsd: '0.50');
+} catch (SparkRayPriceChangedError $error) {
+    // Nothing was created. Quote again and decide.
+} catch (SparkRayInsufficientBalanceError $error) {
+    // Top up, then resubmit.
+} catch (SparkRayError $error) {
+    error_log($error->describe());                   // one line, never contains the API key
+    echo $error->guidance(), "\n";                   // what to do about it
 }
 ```
 
-The server clamps anything above 60 and ignores anything that is not a positive integer, so nothing
-is clamped here. The client widens its own request timeout to cover the wait — otherwise the two
-deadlines collide and the parameter looks like it did nothing.
+**Automatic retries** are bounded: two by default (`maxRetries`), with exponential backoff and jitter
+from 0.5 seconds, capped at 8 seconds. A `Retry-After` is honoured when present; one longer than 60
+seconds (`maxRetryAfterSeconds`) is not slept through — the error comes back with its
+`$retryAfterSeconds`. Reads, quotes, the content purge, and creates or retries (which always carry an
+idempotency key, reused on every attempt) are retried on network errors, timeouts, 429 and
+500/502/503/504. 402, 403, 404 and 409 are never retried, nor is a 429 for too many active tasks.
 
-## Start from a local file
+## Webhooks
 
-Image-to-video, face swap and image editing need your material on our side first. Upload returns a
-`sparkray://` URI; that is what goes into the input.
+Pass `webhookUrl` (public HTTPS) to `createTask()` or `run()`, then verify every delivery before
+trusting it:
+
+```php
+use SparkRay\SparkRayWebhook;
+use SparkRay\SparkRayWebhookError;
+
+$secret = getenv('SPARKRAY_WEBHOOK_SECRET') ?: '';
+try {
+    $delivery = SparkRayWebhook::verifyRequest($secret);  // raw php://input + X-SparkRay-* headers
+} catch (SparkRayWebhookError $error) {
+    http_response_code(400);                         // $error->reason says why; do not process it
+    exit;
+}
+http_response_code(200);                             // acknowledge first, then do the slow work
+
+if ($delivery->isTest()) {
+    exit;
+}
+$state = $delivery->state();                         // task.failed covers failed, expired and canceled
+```
+
+Inside a framework that has already read the body, hand over the exact bytes it received:
+
+```php
+$delivery = SparkRayWebhook::verifyRequest(
+    secret: $secret,
+    server: $_SERVER,
+    rawBody: $rawBody,
+);
+```
+
+- Events are `task.succeeded`, `task.failed` and `webhook.test`. A delivery exposes `$event`,
+  `$taskId`, `$deliveryId`, `$timestamp` and the decoded `$payload`.
+- The signature is `X-SparkRay-Signature: v1=<hex>`, the HMAC-SHA256 of `"<timestamp>.<raw body>"`
+  keyed with your webhook secret. During a secret rotation `X-SparkRay-Previous-Signature` is sent
+  too; a delivery is accepted when either matches. Timestamps more than 300 seconds away are refused
+  (`toleranceSeconds` changes that).
+- Deliveries may be repeated: deduplicate on `$delivery->deliveryId`. Treat a delivery as a hint and
+  re-read the task with `$client->getTask($taskId)` before acting on money or files.
+- Three mistakes this class avoids: verifying a re-encoded body (`json_encode(json_decode(...))`
+  changes the bytes), comparing signatures with `==` (it uses `hash_equals`), and skipping the
+  timestamp check (a captured delivery could be replayed forever).
+
+`examples/webhook-receiver.php` is a complete receiver; `php examples/webhook-receiver.php --self-test`
+checks it offline.
+
+## Spend safety
+
+- **Quote first; it is free.** `checkQuote()` and `run()` refuse to spend when the quote has no usable
+  price or its worst case is above your ceiling. Nothing is created in either case.
+- **Guard the create.** A create sent with `expectedCost` is refused (409, `SparkRayPriceChangedError`)
+  rather than reserving more. Neither `run()` nor anything else in this package resubmits at a higher
+  price.
+- **Keep one idempotency key per submission** and reuse it for every resend; a lost response does not
+  prove the task was not created.
+- **A task that succeeds is charged**, even when the result disappoints. `retryTask($taskId,
+  expectedCost: ...)` creates a new paid task from a retained request.
+- **Money is a decimal string.** Compare amounts with `SparkRayClient::compareUsd()`, or convert them
+  to integer nano-dollars with `SparkRayClient::parseUsd()`; never cast them to float.
+- `purgeTask($taskId)` permanently removes a settled task's inputs and outputs; billing records stay.
+  It is not a cancel — there is no cancel endpoint.
+
+## Uploads
 
 ```php
 $uploaded = $client->uploadFile('/path/to/reference.png');
-$task = $client->createTask(
-    model: 'MODEL_ID_FROM_CATALOG',
-    input: ['image' => $uploaded['uri'], 'prompt' => 'slow dolly in'],
-    idempotencyKey: SparkRayClient::idempotencyKey(),
-);
+$input = ['prompt' => 'slow dolly in', 'image_url' => $uploaded['uri']];  // field name from inputSchema
 ```
 
-Images, MP4/WebM video, MP3/WAV audio and reference documents (PDF, Word, Excel, PowerPoint,
-Keynote, Pages, Numbers, plain text, Markdown) can all be uploaded; the type is inferred from the
-extension, or pass `UploadContentType::Pdf` and friends explicitly. Images go up to 10 MiB, the rest
-up to 90 MiB.
-
-LoRA weights (a `.safetensors` file, sent as `application/octet-stream`, `UploadContentType::Lora`)
-go up to 2 GiB, and the committed URI goes into `loras[].path`. A file that large can outlast the
-ten-minute upload timeout, so raise it for big ones:
-
-```php
-$client = new SparkRayClient(uploadTimeoutSeconds: 3600.0);
-$lora = $client->uploadFile('/path/to/style.safetensors');
-$input = ['prompt' => 'a lantern in fog', 'loras' => [['path' => $lora['uri']]]];
-```
-
-The other fields of each `loras` entry come from that model's `inputSchema`.
-
-An upload's URI lasts one day. To keep a file for later requests, save it to the
-[asset library](#asset-library).
+`uploadFile()` asks for an upload ticket, PUTs the bytes straight to storage (streamed with
+`ext-curl`, without the API key) and commits them. The committed `sparkray://f/…` URI is what goes into
+the input. Uploads are temporary — at most 24 hours; save a file to the asset library to keep it. The
+type is inferred from the extension, or pass `UploadContentType::Pdf` and friends (or any media type
+string) explicitly. The ticket's `maxBytes` is the limit the server enforces. LoRA weights
+(`.safetensors`, `UploadContentType::Lora`) go into `loras[].path`; raise `uploadTimeoutSeconds` on the
+client for large files.
 
 ## Asset library
 
-Added in 0.3.0. Files you use again and again — a character portrait, a style reference, a voice
-sample — belong in your asset library: each saved file gets a stable `uri` of the form
-`sparkray://a/<id>` that works in any media field of model inputs sent with keys of the same
-workspace, until it is deleted. The library never hands out a public or permanent link.
-
-The key decides the library. A key created in your personal workspace reaches your personal library;
-a key created in a team workspace, by any member, reaches that team's shared library and never
-anyone's personal one. With a team key, what may change follows the current role of the member who
-created it: owner and admin can save, rename, favorite and delete anything; developer can save, and
-rename, favorite or delete what they saved; billing and readonly can only read and use assets.
+Saved files get a stable `sparkray://a/<id>` URI that works in any media field of model inputs sent
+with keys of the same workspace, until the asset is deleted. Reading needs the key's `read_assets`
+permission and changing needs `manage_assets`.
 
 ```php
 use SparkRay\AssetSource;
 
-// Save the first output of one of your successful tasks (with a team key, one of the team's).
-// source: 'url' with url: ..., and source: 'upload' with fileId: ..., work the same way. The
-// required Idempotency-Key is added for you.
-$hero = $client->assets->create(source: AssetSource::TaskOutput, taskId: 'job_...', index: 0, name: 'Hero portrait');
-
-// Or upload a local file and save it in one call; the name defaults to the file name.
+$hero = $client->assets->create(source: AssetSource::TaskOutput, taskId: 'sr_...', key: 'out-0', name: 'Hero portrait');
 $voice = $client->assets->uploadFile('/path/to/voice-sample.wav');
 
-// Later, in any request: the uri goes where the model's schema expects a file.
-$input = ['prompt' => 'Slow push-in, light rain', 'image_url' => $hero['uri']];
-
-// Every saved image, newest first, across all pages.
 foreach ($client->assets->iterAll(kind: 'image', q: 'portrait') as $saved) {
-    echo $saved['uri'], ' ', $saved['name'], ' ', $saved['bytes'], "\n";
+    echo $saved['uri'], ' ', $saved['name'], "\n";
 }
+
+$client->assets->update($hero['uri'], favorite: true, tags: ['hero']);
+$favorites = $client->assets->list(favorite: true, sort: 'name');
+$fresh = $client->assets->get($hero['uri']);
+$client->assets->delete($voice['uri']);
 ```
 
 | Method | Returns |
 | --- | --- |
-| `assets->create(source:, taskId:, key:, index:, fileId:, url:, name:, idempotencyKey:)` | The saved asset: `id`, `uri`, `name`, `kind`, `bytes`, `favorite`, `model`, `previewUrl`, … |
+| `assets->create(source:, taskId:, key:, fileId:, name:, idempotencyKey:)` | The saved asset. `source` is `task_output` (with `taskId`, and `key` when the task has several outputs) or `upload` (with `fileId`) |
 | `assets->uploadFile($path, name:, contentType:)` | Uploads with `uploadFile()`, then saves; the saved asset |
-| `assets->list(kind:, source:, q:, favorite:, collectionId:, entityId:, sort:, cursor:, limit:)` | One page: `items`, `nextCursor` (absent on the last page) |
-| `assets->iterAll(...)` | A generator over every matching asset, with the same filters as `list` |
+| `assets->list(kind:, source:, q:, favorite:, model:, tag:, sort:)` | Every match in one response: `items`, `usage`, `limits`, `nextCursor` |
+| `assets->iterAll(...)` | A generator over every match, with the same filters as `list` |
 | `assets->get($assetId)` | One asset with a fresh `previewUrl` |
-| `assets->update($assetId, name:, favorite:)` | The updated asset; only what you pass changes, the `uri` stays the same |
-| `assets->delete($assetId)` | `['id' => ..., 'deleted' => true]`; the `uri` stops working at once |
-| `assets->usage()` | `scope` (which library, role, `canWrite`, `canTopUp`), plan, usage, today's count |
-| `assets->characters->list(assetId:, cursor:, limit:)` / `iterAll(...)` | Characters, newest first: `id`, `name`, `note`, `cover`, `assets` (the images in order), `count` |
-| `assets->characters->get($characterId)` | One character with its images in order |
+| `assets->update($assetId, name:, favorite:, tags:)` | The updated asset; only what you pass changes, the `uri` stays |
+| `assets->delete($assetId)` | `['id' => ..., 'deleted' => true]`; the `uri` stops working in new requests |
 
-- `$assetId` may be the bare `ast_…` id or the `sparkray://a/…` reference. An empty id, a blank filter,
-  an unknown `sort` or `source`, or a save that mixes two sources throws `InvalidArgumentException`
+- `$assetId` may be the bare `ast_…` ID or the `sparkray://a/…` URI. An empty ID, a blank filter, an
+  unknown `sort` or `source`, or a save that mixes two sources throws `InvalidArgumentException`
   before anything is sent.
-- `source` takes one value or a list of them (`AssetSource` cases or `task_output`, `upload`,
-  `url`). `favorite: true` lists only favorites and `favorite: false` only the rest; leave it null
-  for both.
 - `sort` is `AssetSort::Recent` (the default, newest first), `Oldest`, `Name` or `Size`, or the same
-  values as strings. A `nextCursor` only works with the `sort` it came from; sending it with another
-  one fails with `400`. `iterAll()` keeps your filters and `sort` on every page, and its arguments
-  are checked when you call it, not when the loop starts.
-- Saving the same task output, upload or URL again returns the asset you already have. Pass your
-  own `idempotencyKey` to replay a save safely after an uncertain response, for example across a
-  restart.
-- `previewUrl` is a private preview signed for at most 20 minutes. Show it; store `uri`.
-- Storage unlocks with the owner's lifetime top-ups, and the owner's personal and team libraries
-  share one allowance. `assets->usage()` reports the whole allowance; with a team key whose creator
-  is not the owner, `scope.canTopUp` is false and `lifetimeTopupUsd` and `topupToNextTierUsd` are
-  omitted, so read both with `?? null`.
-- A refused call throws `SparkRayError` with a `$reason`: `asset_library_locked`,
-  `asset_library_full` and `asset_file_too_large` (400, plan limits — read `assets->usage()` for the
-  numbers), `asset_daily_limit` (429, resets at 00:00 UTC, with `$retryAfterSeconds`),
-  `asset_storage_full` (503, temporary), `asset_permission_denied` (403, the team role does not
-  allow this change), `asset_workspace_forbidden` (403, this key cannot reach that library, for
-  example because its creator left the team) and `asset_entity_name_taken` (409, a character with
-  that name already exists). The set, which matches the contract, is the `AssetErrorReason` enum;
-  `$reason` holds any other value the server sends unchanged, so keep a default branch.
-
-```php
-use SparkRay\AssetErrorReason;
-use SparkRay\SparkRayError;
-
-try {
-    $client->assets->create(source: 'url', url: 'https://example.com/still.png');
-} catch (SparkRayError $error) {
-    if ($error->assetErrorReason() !== AssetErrorReason::LibraryFull) {
-        throw $error;
-    }
-    $usage = $client->assets->usage();
-    printf("Full on %s; next plan: %s\n", $usage['tier']['name'], $usage['nextTier']['name'] ?? 'none');
-}
-```
-
-### Favorites, folders and characters
-
-Every asset has a `favorite` flag; in a team library everyone sees the same favorites. Folders
-(collections in the API) and characters are created and arranged on the Assets page of the web app;
-the API reads them. Each asset also carries `model` and `modelName`, the model that generated it
-(empty strings for uploads and links).
-
-```php
-use SparkRay\AssetSort;
-
-// Mark a favorite, then list only favorites in one folder, A to Z.
-$client->assets->update($hero['uri'], favorite: true);
-$page = $client->assets->list(favorite: true, collectionId: 'col_...', sort: AssetSort::Name);
-
-// A character is a named, ordered set of images. Put its images, in order, into the model's
-// reference image field (getModel() shows which field takes a list of images).
-$mia = $client->assets->characters->get('ety_...');
-$references = array_column($mia['assets'], 'uri');      // ['sparkray://a/ast_...', ...]
-```
-
-An unknown folder, and an unknown character, both fail with `404`. Characters used to be called
-personas: existing `sparkray://p/<id>` references keep resolving to the same images, in your personal
-library only; new code should use the `sparkray://a/` references a character lists.
-
-See the asset library guide:
-[organizing](https://sparkray.ai/docs/media#asset-library-organize) and
-[characters](https://sparkray.ai/docs/media#asset-library-characters).
-
-## Not every result is a file
-
-Speech-to-text answers in text, so check `SparkRayClient::outputText($task)` before reaching for the
-assets. A transcription that reports timing also carries `output.transcript`, with the detected
-language and per-word start and end times. A layer decomposition returns a base image followed by
-transparent layers, each with a `layer` object holding its `zIndex` and, when the model reports it,
-a `boundingBox` on the base.
-
-## Webhooks
-
-```php
-use SparkRay\SparkRayWebhook;
-
-// The secret comes first. The other three are optional: $_SERVER and the raw bytes of
-// php://input are read for you unless a framework already consumed them.
-$delivery = SparkRayWebhook::verifyRequest(getenv('SPARKRAY_WEBHOOK_SECRET') ?: '');
-
-// Inside a framework that buffers the body, hand it the exact bytes yourself:
-$delivery = SparkRayWebhook::verifyRequest(
-    secret: getenv('SPARKRAY_WEBHOOK_SECRET') ?: '',
-    server: $_SERVER,
-    rawBody: $request->getContent(),
-);
-```
-
-Three ways PHP code gets this wrong, all of which this class avoids:
-
-- **Re-serialising the body before verifying.** `json_decode` then `json_encode` changes the bytes,
-  and the signature will never match. Verify the raw bytes.
-- **Comparing signatures with `==` or `===`.** Beyond timing, `==` on two strings that both look
-  like `0e…` compares them as numbers — `"0e123" == "0e456"` is `true`. This uses `hash_equals`.
-- **Skipping the timestamp check.** A valid signature stays valid forever; without a freshness
-  window, a captured delivery can be replayed.
+  values as strings. `favorite: false` lists only the assets that are not favorites.
+- Every save carries an `Idempotency-Key`; pass your own `idempotencyKey` to replay a save safely
+  after an uncertain response.
+- `previewUrl` is a private, short-lived preview. Show it; store `uri`.
+- A full library is refused with reason `LIBRARY_FULL`; an output or upload that is gone with
+  `ASSET_UNAVAILABLE`.
 
 ## Balance, usage and history
 
 ```php
-$balance = $client->getBalance();                       // available / held / total, USD strings
-$usage = $client->getUsage('2026-09-01', '2026-09-08');  // settled spend over [from, to)
+$balance = $client->getBalance();                    // balance, available, held: USD strings
+$usage = $client->getUsage('2026-12-01', '2026-12-07');  // UTC dates, both inclusive
 
-foreach ($client->iterTasks(state: 'succeeded') as $summary) {
-    echo $summary['taskId'], "\n";                      // every page, filters repeated for you
+foreach ($client->iterTasks(state: 'succeeded', from: '2026-12-01') as $record) {
+    echo $record['taskId'], ' ', $record['cost'], "\n";
 }
 ```
 
-Amounts are decimal strings, never floats — compare them with `SparkRayClient::compareUsd()`. `held` is
-money reserved by tasks that have not settled, so it is neither spent nor available.
+- `getBalance()` needs the key's `read_balance` permission. `held` is reserved by tasks that have not
+  settled; it is neither spent nor available.
+- `getUsage()` needs `read_usage`. Without dates it covers the last 30 days; `totalSpend` sums settled
+  charges only.
+- `listTasks()` returns one page as `{object, data, has_more, next_cursor}`; `iterTasks()` follows
+  `next_cursor` for you, repeating every filter (`state`, `model`, `from`, `to`, `id`, `q`, `limit`).
+  Both need `read_tasks`.
+- A key only sees the tasks it created itself; another key's task ID answers 404.
 
-Dates are UTC calendar days, `YYYY-MM-DD`, forming a half-open `[from, to)` interval of at most 92
-days. All three calls see only this API key: sibling keys and console generations are not included.
+## Text models
 
-`getUsage()` is for reconciliation, not for progress. It has an account-wide budget of 30 requests
-per minute shared by every key, and that limiter fails closed — polling it can lock the whole
-account out of its own reporting. Follow a task with `getTask()` instead. Its totals cover settled
-charges only, so late settlement can still move a number you read today.
+The OpenAI-compatible endpoints under `https://api.sparkray.ai/v1` (chat completions, responses,
+messages, embeddings, speech, images, videos) are not wrapped here; point an OpenAI-compatible PHP
+client at that base URL. To show a chat model a local image, video or audio file, upload it with this
+package and put the returned `sparkray://f/…` URI into the content part.
 
-`listTasks()` returns one page as `{items, hasMore, nextCursor}`. Paginating by hand means repeating
-every filter unchanged and moving only the cursor, and stopping when `hasMore` is false **or**
-`nextCursor` is empty — checking only `hasMore` turns a server-side glitch into an endless loop of
-paid calls that looks like a hang. `iterTasks()` does all of that.
+## Troubleshooting
 
-## Errors
+- **`SPARKRAY_API_KEY is not set`** — export it in the environment of the PHP process. Under PHP-FPM,
+  pass it through the pool configuration; the client also reads `$_SERVER`.
+- **401** — the key is missing, malformed, revoked or expired. Run `php examples/check-connection.php`.
+- **403 "this key lacks the … permission"** — change the key's permissions in the console; topping up
+  does not help.
+- **404 for a task you just created** — it was created with another key.
+- **409 `SparkRayPriceChangedError`** — quote again. **409 `SparkRayIdempotencyConflictError`** — the
+  key was used for a different request; resend the original request, or the new one under a new key.
+- **`SparkRayWaitTimeoutError`** — the task is still running. Call `waitForTerminal()` again with
+  `$error->taskId`.
+- **Webhook `invalid_signature`** — the body was re-encoded before verification, or the secret is not
+  the one that signed it. **`stale_timestamp`** — the server clock is off; sync it.
+- **Behind an egress proxy** — `ext-curl` honours `https_proxy`; the stream-wrapper fallback does not.
 
-Failures throw `SparkRayError` carrying `$businessCode`, `$requestId`, `$retryAfterSeconds` and `$reason`.
-`$reason` is null unless the server sent one (see [Asset library](#asset-library)).
+## Examples
 
-Branch on the business code or the reason, never on the message — messages are translated, codes
-are not. **HTTP
-503 is shared by three different business codes**, so the status alone cannot tell you what to do:
-
-| Code | Meaning | What to do |
-| --- | --- | --- |
-| `40003` | uploaded bytes do not match their ticket | upload again |
-| `40004` | no deployment serves that parameter combination | change the named parameter |
-| `40310` | the account has not verified its email address | open the verification link; the same key then works |
-| `409` | the idempotency key was reused for a different request, or by a sibling key | resend the original request under that key, or the changed one under a new key |
-| `40901` | the price moved before the task was created | quote again, keep the same idempotency key |
-| `503` | a dependency is briefly unavailable | back off by `Retry-After` |
-| `50301` | no usable deployment or price right now | refresh the catalogue |
-| `50302` | a synchronous generation failed upstream and was refunded | retry with a **new** idempotency key |
-
-`$error->guidance()` returns the same advice at runtime, and the more specific advice for a known
-`$reason`.
-
-Retryable failures are retried with backoff inside one request's timeout. When the server's
-`Retry-After` is longer than the client's retry ceiling or than what that timeout has left, the
-error is thrown at once, with its `$retryAfterSeconds`, instead of being slept through into a local
-timeout.
-
-## Two things that will save you money
-
-**Keep one idempotency key per submission**, and reuse it for every resend — a lost response does
-not prove the task was not created.
-
-**A task that succeeds is charged**, even if the result disappoints. `quote()` reserves nothing.
-
-## What this package does not do
-
-**Text models.** They speak the OpenAI, Anthropic and Gemini wire formats; the established PHP
-clients for those already work against `https://api.sparkray.ai/v1`.
-
-Chat models that read images, video or audio still need this package for one thing: getting a local
-file to them. Upload it here and put the returned `sparkray://f/…` URI in an `image_url`, `video_url`
-or `audio_url` content part. Uploaded images also keep the up-front hold small, and an `audio_url`
-part accepts only an uploaded file.
-
-**Browser-side code.** The key belongs on your server, never in anything you ship to a visitor.
+| Script | What it does |
+| --- | --- |
+| `php examples/check-connection.php` | Lists the models the key can call. Free. |
+| `php examples/quote.php <model-id> "<prompt>" [max-cost]` | Quotes one request and applies the spend guard. Free. |
+| `php examples/run-example.php <model-id> "<prompt>"` | Quotes; with `--max-cost=USD --pay` it creates the task (paid) and waits. |
+| `php examples/webhook-receiver.php --self-test` | Verifies a signed test delivery offline; serve it with `php -S` for real ones. |
 
 ## Links
 
 - [Documentation](https://sparkray.ai/docs)
 - [API reference](https://sparkray.ai/docs/api-reference)
+- The API contract this package follows is pinned at `contracts/openapi.yaml`.
 
 ---
 

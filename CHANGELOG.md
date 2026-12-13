@@ -1,5 +1,84 @@
 # Changelog
 
+## 0.2.0 — Unreleased
+
+Aligns the client with the v2 API contract pinned in `contracts/openapi.yaml`. Several changes break
+0.1 callers; each is listed below.
+
+### Added
+
+- `SparkRayClient::checkQuote()` and `QuoteCheck`: the spend guard. A quote is usable only when
+  `amountUsd` (or `amount`) is a decimal above zero; the worst case is `max(amountUsd, maxAmountUsd)`;
+  a worst case above the caller's ceiling is refused. Missing, malformed or zero amounts fail closed.
+- `SparkRayClient::run()`: quote, guard, create with `expectedCost` set to the quoted amount, and wait.
+  It never resubmits after a price change.
+- `SparkRayClient::parseUsd()` and `formatUsd()`: exact decimal-string and integer nano-dollar
+  conversion, with no floats and no extension required.
+- `SparkRayClient::isReviewPending()`, and `waitForTerminal(raiseOnFailure: true)`, which throws
+  `SparkRayTaskFailedError` (`$taskId`, `$state`, `$errorCode`, `$errorMessage`, `$settled`, `$cost`).
+- `listTasks()` and `iterTasks()` accept several states and models, `id` and `q`.
+- `retryTask(expectedCost: ...)`, `createTask(webhookUrl: ...)` and `getUsage(model:, state:, origin:)`.
+- Typed errors for both response dialects: `SparkRayAuthenticationError`, `SparkRayPermissionError`
+  (with `SparkRayModelNotAllowedError`, `SparkRayIpNotAllowedError`), `SparkRayBillingError` (with
+  `SparkRayInsufficientBalanceError`, `SparkRaySpendCapExceededError`), `SparkRayNotFoundError`,
+  `SparkRayConflictError` (with `SparkRayPriceChangedError`, `SparkRayIdempotencyConflictError`),
+  `SparkRayGoneError`, `SparkRayRateLimitError` (with `SparkRayConcurrencyLimitError`),
+  `SparkRayServerError` (with `SparkRayPricingUnavailableError`), `SparkRayInvalidRequestError`, and
+  the client-side `SparkRaySpendGuardError` (with `SparkRayQuoteUnusableError`,
+  `SparkRayBudgetExceededError`), `SparkRayWaitTimeoutError` and `SparkRayTaskFailedError`. Every
+  `SparkRayError` now also exposes `$errorType` and `$errorCode`.
+- Webhook deliveries expose `$deliveryId`, `isTest()` and `state()`; `verify()` accepts
+  `previousSignature`, `deliveryId` and `event`.
+- Examples: `check-connection.php` (read-only), `quote.php` (quote only), `run-example.php` (paid only
+  with `--max-cost` and `--pay`) and `webhook-receiver.php` (with an offline `--self-test`).
+
+### Changed
+
+- Tasks use the unified endpoints: `createTask()` posts to `POST /v1/tasks` (HTTP 202, top-level
+  `taskId`), `getTask()` reads `GET /v1/tasks/{taskId}`, `listTasks()` reads `GET /v1/tasks` and
+  returns `{object, data, has_more, next_cursor}`, and `purgeTask()` is
+  `DELETE /v1/tasks/{taskId}/content`.
+- The base URL is the API origin, `https://api.sparkray.ai`. A 0.1 base URL ending in `/api/v1` is
+  still accepted and that suffix is dropped.
+- `quote()` returns the contract's fields (`amountUsd`, `amount`, `maxAmountUsd`, …). A quote is an
+  estimate; it reserves nothing.
+- Every create and retry sends an `Idempotency-Key` (generated when not given) and reuses it on the
+  client's own retries, so they are retried on network errors, timeouts, 429 and 5xx.
+- Retry policy: two retries by default, exponential backoff with jitter from 0.5 s capped at 8 s, and
+  a `Retry-After` above 60 s is returned to the caller instead of slept through. 402, 403, 404, 409
+  and a 429 for too many active tasks are never retried. HTTP 408 is no longer retried.
+- `waitForTerminal()` waits by default until the task's `deadlineAt` plus 60 seconds, and its timeout
+  error is `SparkRayWaitTimeoutError`, carrying the task ID. `SparkRayTimeoutError` is no longer
+  final.
+- `getUsage()` dates are UTC days, both inclusive.
+- Webhooks are verified with the `X-SparkRay-Signature: v1=<hex>` scheme: lower-case hex
+  HMAC-SHA256 of `"<timestamp>.<raw body>"`, accepted when it or `X-SparkRay-Previous-Signature`
+  matches, with a 300-second timestamp tolerance. `verify()` no longer takes `$payloadVersion`.
+- The asset library follows the contract: `source` is `task_output` or `upload`, the listing filters
+  are `kind`, `source`, `q`, `favorite`, `model`, `tag` and `sort`, `update()` accepts `tags`, and the
+  failure reasons are the contract's seven `AssetErrorReason` values.
+- `scripts/check_contract.php` compares against the pinned contract offline by default; `--live`
+  opts into comparing with the published copy.
+
+### Removed
+
+- Quote IDs and locked prices: `createTask(quoteId:)` and the 0.1 quote fields.
+- `createTask(retentionSeconds:, waitSeconds:)` and `quote(callBackUrl:)`.
+- `SparkRayAssets::usage()`, `SparkRayAssets::$characters` and `SparkRayAssetCharacters`: those
+  routes are not part of the API.
+- Asset saves from a URL (`source: 'url'`, `url:`) and by output `index:`; the `collectionId`,
+  `entityId`, `cursor` and `limit` listing filters.
+- The 0.1 webhook scheme: `X-Webhook-*` headers, the payload-version concept,
+  `SparkRayWebhook::PAYLOAD_VERSION_HEADER` and `VerifiedWebhook::taskRecord()`.
+
+### Fixed
+
+- A missing or zero quote amount can no longer be read as a price of zero.
+- Errors of the `/v1/*` dialect (`{"error": {...}}`) are parsed instead of being reported as an
+  unreadable response, and every error carries the request ID from the body or the
+  `X-SparkRay-Request-Id` / `X-Request-Id` header.
+- Model IDs are sent as path segments, each encoded on its own.
+
 ## 0.1.0 - 2026-12-09
 
 - Initial public release of `sparkray/sparkray-php`.
