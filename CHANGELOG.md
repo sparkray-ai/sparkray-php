@@ -7,6 +7,7 @@ Aligns the client with the v2 API contract pinned in `contracts/openapi.yaml`. S
 
 ### Added
 
+- `importFile`, `listModelIds`, `getAssetsUsage`, `listAssetEntities`, `getAssetEntity` and paid `enhancePrompt`.
 - `SparkRayClient::checkQuote()` and `QuoteCheck`: the spend guard. A quote is usable only when
   `amountUsd` (or `amount`) is a decimal above zero; the worst case is `max(amountUsd, maxAmountUsd)`;
   a worst case above the caller's ceiling is refused. Missing, malformed or zero amounts fail closed.
@@ -69,8 +70,7 @@ Aligns the client with the v2 API contract pinned in `contracts/openapi.yaml`. S
 
 - Quote IDs and locked prices: `createTask(quoteId:)` and the 0.1 quote fields.
 - `createTask(retentionSeconds:, waitSeconds:)` and `quote(callBackUrl:)`.
-- `SparkRayAssets::usage()`, `SparkRayAssets::$characters` and `SparkRayAssetCharacters`: those
-  routes are not part of the API.
+- `SparkRayAssets::usage()`, `SparkRayAssets::$characters` and `SparkRayAssetCharacters`. Use the new client methods above.
 - Asset saves from a URL (`source: 'url'`, `url:`) and by output `index:`; the `collectionId`,
   `entityId`, `cursor` and `limit` listing filters.
 - The 0.1 webhook scheme: `X-Webhook-*` headers, the payload-version concept,

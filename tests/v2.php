@@ -501,7 +501,28 @@ $t = new ScriptedTransport([]);
 try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->collectStream('m', timeoutSeconds: 0.0); check('a non-positive stream timeout is refused', false); }
 catch (InvalidArgumentException) { check('a non-positive stream timeout is refused before any call', $t->calls === []); }
 
-/* @@ more sections are appended below @@ */
+$t = new ScriptedTransport([
+    bare(['object' => 'list', 'data' => [['id' => 'model-1']]]),
+    env(['bytes' => 12]), env(['items' => [], 'nextCursor' => 'b']),
+    env(['assets' => [['uri' => 'sparkray://a/ast_1']]]),
+    env(['prompt' => 'Sunrise', 'costUsd' => '0.001']),
+]);
+$client = new SparkRayClient(transport: $t, sleeper: $noSleep);
+check('model IDs use the bare endpoint', $client->listModelIds()['data'][0]['id'] === 'model-1'
+    && $t->calls[0]['url'] === 'https://api.sparkray.ai/v1/models');
+check('storage usage', $client->getAssetsUsage()['bytes'] === 12
+    && str_ends_with($t->calls[1]['url'], '/api/v1/assets/usage'));
+check('entity cursor and kind', $client->listAssetEntities('character', 'a+b', 3)['nextCursor'] === 'b'
+    && str_ends_with($t->calls[2]['url'], '/api/v1/assets/entities?kind=character&cursor=a%2Bb&limit=3'));
+check('encoded ID and references', $client->getAssetEntity('a/b')['assets'][0]['uri'] === 'sparkray://a/ast_1'
+    && str_ends_with($t->calls[3]['url'], '/api/v1/assets/entities/a%2Fb'));
+$result = $client->enhancePrompt('sun', 'text-to-image', 'expand', 'anime', 'rewrite-1');
+check('paid rewrite payload and replay key', $result['costUsd'] === '0.001'
+    && $t->calls[4]['method'] === 'POST' && str_ends_with($t->calls[4]['url'], '/api/v1/prompts/enhance')
+    && $t->calls[4]['headers']['Idempotency-Key'] === 'rewrite-1'
+    && json_decode($t->calls[4]['body'], true) === [
+        'prompt' => 'sun', 'task' => 'text-to-image', 'approach' => 'expand', 'look' => 'anime',
+    ]);
 
 echo "\npassed {$passed}, failed {$failed}\n";
 exit($failed === 0 ? 0 : 1);

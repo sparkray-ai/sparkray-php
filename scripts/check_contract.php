@@ -115,6 +115,19 @@ $checks = [
 ];
 
 $failed = false;
+foreach ([
+    '/api/v1/assets/usage' => 'get',
+    '/api/v1/assets/entities' => 'get',
+    '/api/v1/assets/entities/{id}' => 'get',
+    '/api/v1/prompts/enhance' => 'post',
+    '/api/v1/files/import' => 'post',
+    '/v1/models' => 'get',
+] as $path => $method) {
+    if (!str_contains($contract, "\n  {$path}:\n    {$method}:")) {
+        fwrite(STDERR, "[contract] missing {$method} {$path}\n");
+        $failed = true;
+    }
+}
 foreach ($checks as $label => [$ours, $theirs]) {
     if ($ours !== $theirs) {
         fwrite(STDERR, sprintf(

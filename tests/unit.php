@@ -1135,6 +1135,18 @@ function refusedLocally(callable $call): bool
     return false;
 }
 
+$t = new FakeTransport([envelope(['uri' => 'sparkray://f/fil_1']), envelope(['uri' => 'sparkray://f/fil_2'])]);
+$client = new SparkRayClient(transport: $t, sleeper: $noSleep);
+$url = 'https://huggingface.co/example/model/resolve/main/model.safetensors';
+check('import returns the temporary file URI', $client->importFile($url)['uri'] === 'sparkray://f/fil_1'
+    && $t->calls[0]['method'] === 'POST' && str_ends_with($t->calls[0]['url'], '/api/v1/files/import')
+    && json_decode($t->calls[0]['body'], true) === ['url' => $url]);
+$client->importFile($url, 'test-only');
+check('import includes the optional token only when supplied',
+    json_decode($t->calls[1]['body'], true) === ['url' => $url, 'token' => 'test-only']);
+check('blank import URL refused locally', refusedLocally(static fn (SparkRayClient $c) => $c->importFile(' ')));
+check('blank entity ID refused locally', refusedLocally(static fn (SparkRayClient $c) => $c->getAssetEntity(' ')));
+
 // create: a task output.
 $t = new FakeTransport([envelope($asset)]);
 $client = new SparkRayClient(transport: $t, sleeper: $noSleep);

@@ -310,6 +310,13 @@ client for large files.
 
 ## Asset library
 
+Use `listModelIds()` for the bare model list and `importFile($url)` to import a direct file URL.
+Check storage with `getAssetsUsage()`, page through Cast with
+`listAssetEntities(kind: 'character', cursor: $cursor)` and fetch references with `getAssetEntity($id)`.
+For a paid rewrite use `enhancePrompt($prompt, taskType: 'text-to-image', approach: 'expand', look: 'anime')`.
+Before rewriting, check `GET /console/v1/catalog/prompt-enhance` and approve the current
+`maxCostUsd` reservation. Generation is a separate paid request.
+
 Saved files get a stable `sparkray://a/<id>` URI that works in any media field of model inputs sent
 with keys of the same workspace, until the asset is deleted. Reading needs the key's `read_assets`
 permission and changing needs `manage_assets`.

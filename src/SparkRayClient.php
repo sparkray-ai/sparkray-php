@@ -1355,6 +1355,86 @@ final class SparkRayClient
         return $this->requireArray($this->request('GET', self::JOBS . '/models/' . $encoded, retryable: true));
     }
 
+    /** @return array{object:string,data:list<array{id:string,object:string}>} */
+    public function listModelIds(): array
+    {
+        return $this->requireArray($this->request('GET', '/v1/models', retryable: true));
+    }
+
+    /** @return array{tier:array<string,mixed>,bytes:int,count:int,limitBytes:int,maxCount:int,full:bool,usage:array{count:int,bytes:int},limits:array<string,mixed>} */
+    public function getAssetsUsage(): array
+    {
+        return $this->requireArray($this->request(
+            'GET', self::JOBS . '/assets/usage', retryable: true, capability: 'read_assets',
+        ));
+    }
+
+    /** @return array{items:list<array<string,mixed>>,nextCursor?:string} */
+    public function listAssetEntities(?string $kind = null, ?string $cursor = null, ?int $limit = null): array
+    {
+        $query = self::queryString(['kind' => $kind, 'cursor' => $cursor, 'limit' => $limit]);
+
+        return $this->requireArray($this->request(
+            'GET', self::JOBS . '/assets/entities' . $query, retryable: true, capability: 'read_assets',
+        ));
+    }
+
+    /** @return array{id:string,uri:string,kind:string,name:string,count:int,assets:list<array<string,mixed>>} */
+    public function getAssetEntity(string $entityId): array
+    {
+        $id = $this->requireIdentifier($entityId, 'entityId');
+        if ($id === '.' || $id === '..') {
+            throw new \InvalidArgumentException('invalid entityId');
+        }
+
+        return $this->requireArray($this->request(
+            'GET', self::JOBS . '/assets/entities/' . rawurlencode($id), retryable: true, capability: 'read_assets',
+        ));
+    }
+
+    /** Billable rewrite. Reuse a key only for an unchanged request.
+     * @return array{prompt:string,costUsd:string,taskId:string,settled:bool,replayed:bool}
+     */
+    public function enhancePrompt(
+        string $prompt,
+        ?string $taskType = null,
+        ?string $approach = null,
+        ?string $look = null,
+        ?string $idempotencyKey = null,
+        ?string $model = null,
+        ?string $locale = null,
+        ?string $language = null,
+        ?string $direction = null,
+    ): array {
+        if (trim($prompt) === '') {
+            throw new \InvalidArgumentException('prompt is required');
+        }
+        $body = array_filter([
+            'prompt' => $prompt, 'task' => $taskType, 'approach' => $approach, 'look' => $look,
+            'model' => $model, 'locale' => $locale, 'language' => $language, 'direction' => $direction,
+        ], static fn (?string $value): bool => $value !== null);
+
+        return $this->requireArray($this->request(
+            'POST', self::JOBS . '/prompts/enhance', $body,
+            ['Idempotency-Key' => $this->idempotencyHeader($idempotencyKey)], capability: 'run_models',
+        ));
+    }
+
+    /** Import a direct public URL. A token is accepted only for huggingface.co.
+     * @return array<string,mixed>
+     */
+    public function importFile(string $url, ?string $token = null): array
+    {
+        $body = ['url' => $this->requireIdentifier($url, 'url')];
+        if ($token !== null) {
+            $body['token'] = $this->requireIdentifier($token, 'token');
+        }
+
+        return $this->requireArray($this->request(
+            'POST', self::JOBS . '/files/import', $body, capability: 'run_models',
+        ));
+    }
+
     /* -- Quotes and the spend guard ---------------------------------------- */
 
     /**
