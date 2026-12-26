@@ -1,6 +1,22 @@
 # Changelog
 
-## 0.2.0 — Unreleased
+## 0.2.1 — 2026-12-26
+
+### Added
+
+- Incremental line-by-line SSE streaming via `StreamingTransport::sendStream()` on `CurlTransport` and `StreamTransport` so the 8 MiB response cap applies per SSE line rather than total stream size, preserving `taskId` and `partialText` on line overflow.
+
+### Changed
+
+- Hardened `waitForTerminal()` polling: disabled nested `getTask()` retries, raised progressive backoff cap to 20 s with post-clamp jitter, honored `Retry-After` (seconds and HTTP-date, +0..20% jitter) and `X-SparkRay-Poll-After-Ms` hints while respecting custom intervals, retried transient HTML 502/503/504 responses, and capped final wait sleep before deadline.
+- Pooled persistent `CurlHandle` instances in `CurlTransport` with `curl_reset()`, Fiber/re-entrancy safety, HTTP/2 negotiation, automatic gzip/deflate decoding, bounded 8 MiB response cap, fork-safe pool reset, and clean `close()` / `__destruct()` teardown.
+
+### Fixed
+
+- Forced `CURLOPT_FRESH_CONNECT` on non-idempotent `POST`/`PATCH` calls without an `Idempotency-Key` so libcurl never auto-retries paid requests on stale keep-alive sockets.
+- Marked oversized response `SparkRayTransportError` non-retryable, enforced wall-clock deadlines on `StreamTransport`, and preserved non-2xx HTTP status codes on corrupt gzip responses.
+
+## 0.2.0 — 2026-12-21
 
 Aligns the client with the v2 API contract pinned in `contracts/openapi.yaml`. Several changes break
 0.1 callers; each is listed below.
