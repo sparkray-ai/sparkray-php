@@ -77,6 +77,47 @@ if (str_ends_with($path, '/boom')) {
     return;
 }
 
+// -- Gzipped JSON response: proves transparent gzip negotiation and decoding
+if (str_ends_with($path, '/gzip')) {
+    $headers = received_headers();
+    $payload = json_encode([
+        'code' => 200,
+        'msg' => 'success',
+        'request_id' => 'r_gz',
+        'data' => [
+            'compressed' => true,
+            'accept_encoding' => $headers['accept-encoding'] ?? '',
+            'padding' => str_repeat('sparkray-', 100),
+        ],
+    ], JSON_UNESCAPED_UNICODE);
+    $encoded = gzencode((string) $payload);
+    http_response_code(200);
+    header('Content-Type: application/json');
+    header('Content-Encoding: gzip');
+    header('Content-Length: ' . strlen((string) $encoded));
+    echo $encoded;
+    return;
+}
+
+// -- Oversized response: exceeds the 8 MiB ceiling to test early abort before OOM
+if (str_ends_with($path, '/oversized')) {
+    $bytes = isset($_GET['bytes']) ? max(1, (int) $_GET['bytes']) : (8 * 1024 * 1024 + 131072);
+    http_response_code(200);
+    header('Content-Type: application/octet-stream');
+    header('Content-Length: ' . $bytes);
+    $chunk = str_repeat('X', 65536);
+    $remaining = $bytes;
+    while ($remaining > 0) {
+        $toWrite = min(65536, $remaining);
+        echo $toWrite === 65536 ? $chunk : substr($chunk, 0, $toWrite);
+        if (function_exists('flush')) {
+            flush();
+        }
+        $remaining -= $toWrite;
+    }
+    return;
+}
+
 // -- The /v1 surface answers with a bare object, never an envelope
 if (str_starts_with($path, '/v1/')) {
     http_response_code(200);

@@ -145,7 +145,76 @@ foreach (['CurlTransport' => new CurlTransport(), 'StreamTransport' => new Strea
         check("$name: 40004 raises with code, msg and request_id",
             $e->businessCode === 40004 && $e->getMessage() === 'change aspect_ratio' && $e->requestId === 'r3');
     }
+
+    // Transparent gzip response negotiation and decoding.
+    $gz = (function () use ($client) {
+        $method = new ReflectionMethod($client, 'request');
+        $method->setAccessible(true);
+        return $method->invoke($client, 'GET', '/gzip', null, [], false);
+    })();
+    check("$name: transparent gzip decoding works",
+        ($gz['compressed'] ?? false) === true && str_contains(strtolower((string) ($gz['accept_encoding'] ?? '')), 'gzip'),
+        json_encode($gz));
+
+    // Bounded 8 MiB response ceiling aborts oversized bodies before OOM.
+    try {
+        $transport->send('GET', "http://127.0.0.1:{$port}/oversized", [], null, 10.0);
+        check("$name: 8 MiB response body ceiling aborts oversized body", false, 'nothing was thrown');
+    } catch (\SparkRay\SparkRayTransportError $e) {
+        check("$name: 8 MiB response body ceiling aborts oversized body",
+            str_contains($e->getMessage(), 'ceiling'), $e->getMessage());
+    }
 }
+
+/* Persistent CurlHandle reuse, clean curl_reset after upload, and Fiber/re-entrancy safety. */
+echo "CurlTransport pooling and re-entrancy\n";
+$pooled = new CurlTransport();
+$poolClient = new SparkRayClient(baseUrl: $base, transport: $pooled, sleeper: static fn (float $s) => usleep(1000));
+$poolClient->getTask('pool_1');
+check('CurlTransport pools 1 idle handle after first request', $pooled->idleHandleCount() === 1);
+$idleProp = new ReflectionProperty(CurlTransport::class, 'idleHandles');
+$firstHandleId = spl_object_id($idleProp->getValue($pooled)[0]);
+$poolClient->getTask('pool_2');
+$secondHandleId = spl_object_id($idleProp->getValue($pooled)[0]);
+check('CurlTransport reuses the exact same CurlHandle across sequential calls',
+    $firstHandleId === $secondHandleId && $pooled->idleHandleCount() === 1);
+
+// Re-entrancy / Fiber safety: concurrent checkouts must never share the same CurlHandle.
+$checkout = new ReflectionMethod(CurlTransport::class, 'checkoutHandle');
+$h1 = $checkout->invoke($pooled);
+check('checkout removes handle from idle pool while in flight', $pooled->idleHandleCount() === 0);
+$h2 = $checkout->invoke($pooled);
+check('concurrent checkout allocates a distinct CurlHandle (re-entrancy safe)',
+    spl_object_id($h1) !== spl_object_id($h2));
+unset($h1, $h2);
+
+if (class_exists(Fiber::class)) {
+    $fiberResults = [];
+    $f1 = new Fiber(static function () use ($poolClient, &$fiberResults): void {
+        Fiber::suspend();
+        $fiberResults[] = $poolClient->getTask('fiber_1')['path'];
+    });
+    $f2 = new Fiber(static function () use ($poolClient, &$fiberResults): void {
+        Fiber::suspend();
+        $fiberResults[] = $poolClient->getTask('fiber_2')['path'];
+    });
+    $f1->start();
+    $f2->start();
+    $f1->resume();
+    $f2->resume();
+    check('CurlTransport works cleanly across PHP Fibers without corrupting handles',
+        $fiberResults === ['/v1/tasks/fiber_1', '/v1/tasks/fiber_2'] && $pooled->idleHandleCount() === 1,
+        json_encode($fiberResults));
+}
+
+// Oversized abort discards the dirty handle instead of returning it to the pool.
+$pooled->close();
+check('close() releases every idle CurlHandle', $pooled->idleHandleCount() === 0);
+try {
+    $pooled->send('GET', "http://127.0.0.1:{$port}/oversized?bytes=" . (8 * 1024 * 1024 + 65536), [], null, 10.0);
+} catch (\SparkRay\SparkRayTransportError) {
+}
+check('aborted oversized transfer does not return handle to idle pool', $pooled->idleHandleCount() === 0);
 
 /* The upload leg: really PUT bytes at the loopback "storage", checking streaming and header
    forwarding one by one. */
@@ -177,7 +246,8 @@ final class TicketTransport implements Transport
 }
 
 @unlink(__DIR__ . '/srv/received.bin');
-$transport = new TicketTransport(new CurlTransport(), "http://127.0.0.1:{$port}/storage/put");
+$uploadCurl = new CurlTransport();
+$transport = new TicketTransport($uploadCurl, "http://127.0.0.1:{$port}/storage/put");
 $client = new SparkRayClient(baseUrl: $base, transport: $transport, sleeper: static fn (float $s) => usleep(1000));
 $file = $client->uploadFile($tmp);
 check('uploadFile commits and returns the URI', $file['uri'] === 'sparkray://f/fil_live');
@@ -192,6 +262,14 @@ check('no Authorization reached the storage host', !isset($sentHeaders['authoriz
 check('Content-Length was set from the stream', (string) ($sentHeaders['content-length'] ?? '') === (string) strlen($payload));
 check('Expect: 100-continue suppressed', !isset($sentHeaders['expect']));
 unlink($tmp);
+
+// Verify curl_reset() cleanly clears CURLOPT_UPLOAD / CURLOPT_INFILE before a subsequent GET reuses the handle.
+$afterUpload = $uploadCurl->send('GET', "http://127.0.0.1:{$port}/v1/tasks/after_upload", [], null, 5.0);
+$afterJson = json_decode($afterUpload->body, true);
+check('reusing CurlTransport after streaming upload cleanly resets CURLOPT_INFILE/UPLOAD',
+    $afterUpload->status === 200 && ($afterJson['method'] ?? '') === 'GET' && ($afterJson['body'] ?? '') === ''
+    && $uploadCurl->idleHandleCount() === 1,
+    $afterUpload->body);
 
 /* baseUrl validation */
 echo "baseUrl validation\n";

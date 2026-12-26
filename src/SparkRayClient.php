@@ -867,14 +867,92 @@ interface Transport
     ): HttpResponse;
 }
 
-/** ext-curl transport. Preferred: it streams request bodies without buffering. */
+/**
+ * ext-curl transport with persistent CurlHandle pooling, HTTP/2 negotiation,
+ * transparent gzip/deflate decoding and a bounded response body ceiling.
+ *
+ * Preferred transport: it streams request bodies without buffering and reuses
+ * TCP/TLS/HTTP2 connections across requests via a pool of idle handles.
+ */
 final class CurlTransport implements Transport
 {
-    public function __construct(private readonly float $connectTimeoutSeconds = 10.0)
-    {
+    /** Default local ceiling on buffered response bodies (8 MiB). */
+    public const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+    /** Maximum idle cURL handles kept ready for reuse per transport instance. */
+    public const DEFAULT_MAX_IDLE_HANDLES = 8;
+
+    /** @var list<\CurlHandle> */
+    private array $idleHandles = [];
+
+    private static ?bool $http2Supported = null;
+
+    public function __construct(
+        private readonly float $connectTimeoutSeconds = 10.0,
+        private readonly int $maxResponseBytes = self::MAX_RESPONSE_BYTES,
+        private readonly int $maxIdleHandles = self::DEFAULT_MAX_IDLE_HANDLES,
+    ) {
         if (!extension_loaded('curl')) {
             throw new \RuntimeException('ext-curl is not loaded; use StreamTransport instead');
         }
+        if ($this->maxResponseBytes < 0) {
+            throw new \InvalidArgumentException('maxResponseBytes must not be negative');
+        }
+        if ($this->maxIdleHandles < 0) {
+            throw new \InvalidArgumentException('maxIdleHandles must not be negative');
+        }
+    }
+
+    public function __destruct()
+    {
+        $this->close();
+    }
+
+    /** Release every idle cURL handle held by this transport. */
+    public function close(): void
+    {
+        // Since PHP 8.0 a CurlHandle is an object freed when dropped; curl_close() is a no-op
+        // and deprecated from PHP 8.5, so clearing the pool releases every handle cleanly.
+        $this->idleHandles = [];
+    }
+
+    /** Number of idle handles currently pooled for connection reuse. */
+    public function idleHandleCount(): int
+    {
+        return count($this->idleHandles);
+    }
+
+    private static function supportsHttp2(): bool
+    {
+        if (self::$http2Supported !== null) {
+            return self::$http2Supported;
+        }
+        if (!defined('CURL_HTTP_VERSION_2TLS') || !defined('CURL_VERSION_HTTP2')) {
+            return self::$http2Supported = false;
+        }
+        $version = curl_version();
+        $features = is_array($version) && is_int($version['features'] ?? null) ? $version['features'] : 0;
+
+        return self::$http2Supported = ($features & CURL_VERSION_HTTP2) !== 0;
+    }
+
+    private function checkoutHandle(): \CurlHandle
+    {
+        // Popping removes the handle from the idle pool before use so re-entrant callers
+        // (such as concurrent Fibers) never share a live CurlHandle.
+        if ($this->idleHandles !== []) {
+            $handle = array_pop($this->idleHandles);
+            curl_reset($handle);
+
+            return $handle;
+        }
+
+        $handle = curl_init();
+        if ($handle === false) {
+            throw new SparkRayTransportError('could not initialise a cURL handle');
+        }
+
+        return $handle;
     }
 
     public function send(
@@ -884,91 +962,144 @@ final class CurlTransport implements Transport
         $body,
         float $timeoutSeconds,
     ): HttpResponse {
-        $handle = curl_init();
-        if ($handle === false) {
-            throw new SparkRayTransportError('could not initialise a cURL handle');
-        }
+        $handle = $this->checkoutHandle();
+        $reusable = false;
 
-        $responseHeaders = [];
-        $options = [
-            CURLOPT_URL => $url,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_CUSTOMREQUEST => $method,
-            CURLOPT_TIMEOUT_MS => max(1, (int) round($timeoutSeconds * 1000)),
-            CURLOPT_CONNECTTIMEOUT_MS => max(1, (int) round($this->connectTimeoutSeconds * 1000)),
-            // Never follow redirects: the API does not send 3xx, and a signed URL's redirect
-            // target is outside what the signature covers, so following one would send the bytes,
-            // headers and all, somewhere unverified.
-            CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_SSL_VERIFYPEER => true,
-            CURLOPT_SSL_VERIFYHOST => 2,
-            CURLOPT_HEADERFUNCTION => static function ($_handle, string $line) use (&$responseHeaders): int {
-                $parts = explode(':', $line, 2);
-                if (count($parts) === 2) {
-                    $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
+        try {
+            $responseHeaders = [];
+            $chunks = [];
+            $receivedBytes = 0;
+            $bodyOverflow = false;
+            $maxBytes = $this->maxResponseBytes;
+
+            $options = [
+                CURLOPT_URL => $url,
+                CURLOPT_CUSTOMREQUEST => $method,
+                CURLOPT_TIMEOUT_MS => max(1, (int) round($timeoutSeconds * 1000)),
+                CURLOPT_CONNECTTIMEOUT_MS => max(1, (int) round($this->connectTimeoutSeconds * 1000)),
+                // Never follow redirects: the API does not send 3xx, and a signed URL's redirect
+                // target is outside what the signature covers, so following one would send the bytes,
+                // headers and all, somewhere unverified.
+                CURLOPT_FOLLOWLOCATION => false,
+                CURLOPT_SSL_VERIFYPEER => true,
+                CURLOPT_SSL_VERIFYHOST => 2,
+                CURLOPT_HEADERFUNCTION => static function ($_handle, string $line) use (&$responseHeaders): int {
+                    if (preg_match('#^HTTP/\d(?:\.\d)?\s+\d{3}#i', $line) === 1) {
+                        // Reset on each status line so 1xx or proxy CONNECT headers do not leak.
+                        $responseHeaders = [];
+
+                        return strlen($line);
+                    }
+                    $parts = explode(':', $line, 2);
+                    if (count($parts) === 2) {
+                        $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
+                    }
+
+                    return strlen($line);
+                },
+                CURLOPT_WRITEFUNCTION => static function ($_handle, string $chunk) use (
+                    &$chunks,
+                    &$receivedBytes,
+                    &$bodyOverflow,
+                    $maxBytes,
+                ): int {
+                    $length = strlen($chunk);
+                    $receivedBytes += $length;
+                    if ($maxBytes > 0 && $receivedBytes > $maxBytes) {
+                        $bodyOverflow = true;
+
+                        // Returning 0 aborts the transfer immediately with CURLE_WRITE_ERROR (23)
+                        // before buffering unbounded bytes in memory.
+                        return 0;
+                    }
+                    $chunks[] = $chunk;
+
+                    return $length;
+                },
+            ];
+
+            if (self::supportsHttp2()) {
+                $options[CURLOPT_HTTP_VERSION] = CURL_HTTP_VERSION_2TLS;
+            }
+
+            $lowerHeaders = array_change_key_case($headers, CASE_LOWER);
+            if (!array_key_exists('accept-encoding', $lowerHeaders)) {
+                // Negotiate gzip/deflate automatically; libcurl decompresses before invoking
+                // CURLOPT_WRITEFUNCTION, so the 8 MiB ceiling protects against zip bombs too.
+                $options[CURLOPT_ENCODING] = '';
+            }
+
+            $headerLines = [];
+            foreach ($headers as $name => $value) {
+                $headerLines[] = $name . ': ' . $value;
+            }
+            // Disable 100-continue. curl sends Expect: 100-continue automatically for large bodies,
+            // and a good many object-storage endpoints never answer it, costing a wasted second on
+            // every upload. An empty value after the colon is curl's convention for "remove this
+            // header", not for sending an empty one.
+            if (!array_key_exists('expect', $lowerHeaders)) {
+                $headerLines[] = 'Expect:';
+            }
+            $options[CURLOPT_HTTPHEADER] = $headerLines;
+
+            if (is_resource($body)) {
+                // Streaming upload: a 90 MiB video never enters memory.
+                $stat = fstat($body);
+                $options[CURLOPT_UPLOAD] = true;
+                $options[CURLOPT_INFILE] = $body;
+                $options[CURLOPT_INFILESIZE] = is_array($stat) ? (int) $stat['size'] : -1;
+            } elseif (is_string($body)) {
+                $options[CURLOPT_POSTFIELDS] = $body;
+            }
+
+            curl_setopt_array($handle, $options);
+            $ok = curl_exec($handle);
+            $errorNumber = curl_errno($handle);
+            $errorMessage = curl_error($handle);
+            $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
+
+            if ($bodyOverflow) {
+                throw new SparkRayTransportError(sprintf(
+                    'response body exceeded the local %d-byte ceiling; refusing to buffer an unbounded response',
+                    $maxBytes,
+                ));
+            }
+
+            if ($ok === false || $errorNumber !== 0) {
+                // 28 is CURLE_OPERATION_TIMEOUTED. It has to be thrown separately from other
+                // transport failures because the two mean opposite things to a caller: a timeout means
+                // the request may well have arrived and the outcome is unknown, whereas a refused
+                // connection (7) or a failed TLS handshake (35) means it never went out at all - and
+                // only the latter is safe to resend without an idempotency key. The literal is used
+                // rather than the constant name: the number is stable in libcurl, while the constant
+                // has two spellings across PHP versions.
+                if ($errorNumber === 28) {
+                    throw new SparkRayTimeoutError(sprintf(
+                        'the request exceeded the local %.1fs timeout (curl error 28: %s)',
+                        $timeoutSeconds,
+                        $errorMessage === '' ? 'unknown' : $errorMessage,
+                    ));
                 }
-
-                return strlen($line);
-            },
-        ];
-
-        $headerLines = [];
-        foreach ($headers as $name => $value) {
-            $headerLines[] = $name . ': ' . $value;
-        }
-        // Disable 100-continue. curl sends Expect: 100-continue automatically for large bodies,
-        // and a good many object-storage endpoints never answer it, costing a wasted second on
-        // every upload. An empty value after the colon is curl's convention for "remove this
-        // header", not for sending an empty one.
-        if (!array_key_exists('expect', array_change_key_case($headers, CASE_LOWER))) {
-            $headerLines[] = 'Expect:';
-        }
-        $options[CURLOPT_HTTPHEADER] = $headerLines;
-
-        if (is_resource($body)) {
-            // Streaming upload: a 90 MiB video never enters memory.
-            $stat = fstat($body);
-            $options[CURLOPT_UPLOAD] = true;
-            $options[CURLOPT_INFILE] = $body;
-            $options[CURLOPT_INFILESIZE] = is_array($stat) ? (int) $stat['size'] : -1;
-        } elseif (is_string($body)) {
-            $options[CURLOPT_POSTFIELDS] = $body;
-        }
-
-        curl_setopt_array($handle, $options);
-        $raw = curl_exec($handle);
-        $errorNumber = curl_errno($handle);
-        $errorMessage = curl_error($handle);
-        $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
-        // Since PHP 8.0 a curl handle is an object freed when it goes out of scope, curl_close()
-        // is a no-op, and it is deprecated from 8.5. It is not called here; the handle is reclaimed
-        // along with $handle.
-
-        if ($raw === false || $errorNumber !== 0) {
-            // 28 is CURLE_OPERATION_TIMEOUTED. It has to be thrown separately from other
-            // transport failures because the two mean opposite things to a caller: a timeout means
-            // the request may well have arrived and the outcome is unknown, whereas a refused
-            // connection (7) or a failed TLS handshake (35) means it never went out at all - and
-            // only the latter is safe to resend without an idempotency key. The literal is used
-            // rather than the constant name: the number is stable in libcurl, while the constant
-            // has two spellings across PHP versions.
-            if ($errorNumber === 28) {
-                throw new SparkRayTimeoutError(sprintf(
-                    'the request exceeded the local %.1fs timeout (curl error 28: %s)',
-                    $timeoutSeconds,
+                // The curl error number goes into the message to tell the remaining failures apart.
+                // The URL does not: a signed URL contains credentials.
+                throw new SparkRayTransportError(sprintf(
+                    'network request failed (curl error %d: %s)',
+                    $errorNumber,
                     $errorMessage === '' ? 'unknown' : $errorMessage,
                 ));
             }
-            // The curl error number goes into the message to tell the remaining failures apart.
-            // The URL does not: a signed URL contains credentials.
-            throw new SparkRayTransportError(sprintf(
-                'network request failed (curl error %d: %s)',
-                $errorNumber,
-                $errorMessage === '' ? 'unknown' : $errorMessage,
-            ));
-        }
 
-        return new HttpResponse($status, $responseHeaders, is_string($raw) ? $raw : '');
+            $reusable = true;
+
+            return new HttpResponse($status, $responseHeaders, implode('', $chunks));
+        } finally {
+            // Reset immediately so CURLOPT_INFILE, CURLOPT_WRITEFUNCTION, CURLOPT_HEADERFUNCTION
+            // and header lists are detached right away while libcurl keeps its connection cache.
+            curl_reset($handle);
+            if ($reusable && count($this->idleHandles) < $this->maxIdleHandles) {
+                $this->idleHandles[] = $handle;
+            }
+        }
     }
 }
 
@@ -987,6 +1118,16 @@ final class CurlTransport implements Transport
  */
 final class StreamTransport implements Transport
 {
+    /** Default local ceiling on buffered response bodies (8 MiB). */
+    public const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+    public function __construct(private readonly int $maxResponseBytes = self::MAX_RESPONSE_BYTES)
+    {
+        if ($this->maxResponseBytes < 0) {
+            throw new \InvalidArgumentException('maxResponseBytes must not be negative');
+        }
+    }
+
     public function send(
         string $method,
         string $url,
@@ -1001,9 +1142,13 @@ final class StreamTransport implements Transport
             }
         }
 
+        $lowerHeaders = array_change_key_case($headers, CASE_LOWER);
         $headerLines = [];
         foreach ($headers as $name => $value) {
             $headerLines[] = $name . ': ' . $value;
+        }
+        if (function_exists('gzdecode') && !array_key_exists('accept-encoding', $lowerHeaders)) {
+            $headerLines[] = 'Accept-Encoding: gzip';
         }
         if (is_string($body)) {
             $headerLines[] = 'Content-Length: ' . strlen($body);
@@ -1039,13 +1184,56 @@ final class StreamTransport implements Transport
         // http_get_last_response_headers() would cut support down to 8.5 and above.
         $stream = @fopen($url, 'rb', false, $context);
         $raw = false;
+        $overflow = false;
+        $timedOut = false;
         if ($stream !== false) {
             $wrapperData = stream_get_meta_data($stream)['wrapper_data'] ?? [];
             if (is_array($wrapperData)) {
                 $responseHeaderLines = $wrapperData;
             }
-            $raw = stream_get_contents($stream);
-            fclose($stream);
+            $chunks = [];
+            $receivedBytes = 0;
+            $maxBytes = $this->maxResponseBytes;
+            $readFailed = false;
+            try {
+                while (!feof($stream)) {
+                    $chunk = fread($stream, 65536);
+                    if ($chunk === false) {
+                        $readFailed = true;
+                        break;
+                    }
+                    if ($chunk === '') {
+                        if ((stream_get_meta_data($stream)['timed_out'] ?? false) === true) {
+                            $timedOut = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    $receivedBytes += strlen($chunk);
+                    if ($maxBytes > 0 && $receivedBytes > $maxBytes) {
+                        $overflow = true;
+                        break;
+                    }
+                    $chunks[] = $chunk;
+                }
+            } finally {
+                fclose($stream);
+            }
+            if (!$readFailed && !$overflow && !$timedOut) {
+                $raw = implode('', $chunks);
+            }
+        }
+        if ($overflow) {
+            throw new SparkRayTransportError(sprintf(
+                'response body exceeded the local %d-byte ceiling; refusing to buffer an unbounded response',
+                $this->maxResponseBytes,
+            ));
+        }
+        if ($timedOut) {
+            throw new SparkRayTimeoutError(sprintf(
+                'the request exceeded the local %.1fs timeout (stream wrapper)',
+                $timeoutSeconds,
+            ));
         }
         if ($raw === false && $responseHeaderLines === []) {
             // The stream wrapper reports no error number, so the only usable signal is "no
@@ -1079,7 +1267,27 @@ final class StreamTransport implements Transport
             }
         }
 
-        return new HttpResponse($status, $responseHeaders, is_string($raw) ? $raw : '');
+        $bodyText = is_string($raw) ? $raw : '';
+        $encoding = strtolower(trim($responseHeaders['content-encoding'] ?? ''));
+        if ($bodyText !== '' && ($encoding === 'gzip' || $encoding === 'x-gzip') && function_exists('gzdecode')) {
+            $maxBytes = $this->maxResponseBytes;
+            $decoded = $maxBytes > 0 ? @gzdecode($bodyText, $maxBytes + 1) : @gzdecode($bodyText);
+            if ($decoded === false) {
+                throw new SparkRayTransportError(sprintf(
+                    'response body could not be decoded or exceeded the local %d-byte ceiling',
+                    $maxBytes,
+                ));
+            }
+            if ($maxBytes > 0 && strlen($decoded) > $maxBytes) {
+                throw new SparkRayTransportError(sprintf(
+                    'response body exceeded the local %d-byte ceiling; refusing to buffer an unbounded response',
+                    $maxBytes,
+                ));
+            }
+            $bodyText = $decoded;
+        }
+
+        return new HttpResponse($status, $responseHeaders, $bodyText);
     }
 }
 
@@ -1129,7 +1337,15 @@ final class SparkRayClient
     public const WAIT_GRACE_SECONDS = 60.0;
 
     public const WAIT_INTERVAL_SECONDS = 2.0;
-    public const MAX_WAIT_INTERVAL_SECONDS = 5.0;
+    public const MAX_WAIT_INTERVAL_SECONDS = 20.0;
+    public const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+    public const POLL_HINT_HEADER = 'X-SparkRay-Poll-After-Ms';
+
+    private const POLL_HINT_MIN_SECONDS = 0.5;
+    private const POLL_HINT_MAX_SECONDS = 30.0;
+    private const POLL_ERROR_BASE_SECONDS = 3.0;
+    private const POLL_ERROR_CAP_SECONDS = 30.0;
+    private const MAX_PARSED_RETRY_AFTER_SECONDS = 31536000.0;
 
     /**
      * Below this much budget left, {@see self::waitForTerminal()} stops polling.
@@ -1225,6 +1441,7 @@ final class SparkRayClient
         private readonly float $maxRetryDelaySeconds = 8.0,
         private readonly ?\Closure $sleeper = null,
         private readonly float $maxRetryAfterSeconds = 60.0,
+        private readonly ?\Closure $randomizer = null,
     ) {
         $key = getenv($apiKeyEnvVar);
         if (!is_string($key) || trim($key) === '') {
@@ -1259,6 +1476,14 @@ final class SparkRayClient
                 ),
             ),
         );
+    }
+
+    /** Release pooled transport handles early when done with this client. */
+    public function close(): void
+    {
+        if ($this->transport instanceof CurlTransport) {
+            $this->transport->close();
+        }
     }
 
     /**
@@ -1686,12 +1911,37 @@ final class SparkRayClient
     }
 
     /**
+     * Single non-retried task poll used by {@see self::waitForTerminal()}.
+     *
+     * @return array{0: array<string,mixed>, 1: ?float}
+     */
+    private function pollTask(string $taskId, float $timeoutSeconds): array
+    {
+        [$data, $response] = $this->sendApiRequest(
+            'GET',
+            $this->taskPath($taskId),
+            retryable: false,
+            timeoutSeconds: $timeoutSeconds,
+            capability: 'read_tasks',
+        );
+
+        return [
+            self::normalizeTask($data),
+            self::parsePollAfterMs($response->header(self::POLL_HINT_HEADER)),
+        ];
+    }
+
+    /**
      * Poll until the task is terminal, and return the record.
      *
-     * Polls from two seconds, backing off by 1.5x with jitter to five seconds.
-     * Transient poll errors (network, 429, 5xx) are retried inside the same
-     * deadline; anything else is raised. A `succeeded` task whose assets are
-     * still `pending` keeps being polled.
+     * Polls starting at two seconds (2s -> 3s -> 4.5s in the first 15s),
+     * progressively backing off with jitter to 20 seconds, and honours server
+     * `Retry-After` and `X-SparkRay-Poll-After-Ms` headers. Pass
+     * `$intervalSeconds` / `$maxIntervalSeconds` to override the polling
+     * cadence. Transient poll errors (network, 429, 5xx) are retried inside
+     * the same deadline without nested inner `getTask()` retries; anything
+     * else is raised. A `succeeded` task whose assets are still `pending`
+     * keeps being polled.
      *
      * The deadline is `$timeoutSeconds` when given; otherwise the task's own
      * `deadlineAt` plus 60 seconds of grace, read from the first poll (ten
@@ -1707,10 +1957,12 @@ final class SparkRayClient
      * plus {@see SparkRayWebhook}: a PHP-FPM worker blocked on a video is a
      * worker that is not serving traffic.
      *
-     * @param callable(array<string,mixed>):void|null $onUpdate      Called with each poll result.
-     * @param bool                                    $raiseOnFailure Raise {@see SparkRayTaskFailedError}
-     *                                                               for `failed`, `expired` and
-     *                                                               `canceled` instead of returning them.
+     * @param callable(array<string,mixed>):void|null $onUpdate           Called with each poll result.
+     * @param bool                                    $raiseOnFailure     Raise {@see SparkRayTaskFailedError}
+     *                                                                    for `failed`, `expired` and
+     *                                                                    `canceled` instead of returning them.
+     * @param float|null                              $intervalSeconds    Custom initial poll interval in seconds.
+     * @param float|null                              $maxIntervalSeconds Custom maximum poll interval in seconds.
      *
      * @return array<string,mixed>
      */
@@ -1719,11 +1971,30 @@ final class SparkRayClient
         ?float $timeoutSeconds = null,
         ?callable $onUpdate = null,
         bool $raiseOnFailure = false,
+        ?float $intervalSeconds = null,
+        ?float $maxIntervalSeconds = null,
     ): array {
         $id = $this->requireIdentifier($taskId, 'taskId');
+        if ($intervalSeconds !== null && (!is_finite($intervalSeconds) || $intervalSeconds <= 0.0)) {
+            throw new \InvalidArgumentException('intervalSeconds must be positive');
+        }
+        if ($maxIntervalSeconds !== null && (!is_finite($maxIntervalSeconds) || $maxIntervalSeconds <= 0.0)) {
+            throw new \InvalidArgumentException('maxIntervalSeconds must be positive');
+        }
+        if ($intervalSeconds !== null && $maxIntervalSeconds !== null && $maxIntervalSeconds < $intervalSeconds) {
+            throw new \InvalidArgumentException('maxIntervalSeconds must be at least intervalSeconds');
+        }
+
+        $customInterval = $intervalSeconds !== null;
+        $customMaxInterval = $maxIntervalSeconds !== null;
+        $effectiveMax = $maxIntervalSeconds ?? ($intervalSeconds !== null
+            ? max(self::MAX_WAIT_INTERVAL_SECONDS, $intervalSeconds)
+            : self::MAX_WAIT_INTERVAL_SECONDS);
+        $interval = $intervalSeconds ?? min(self::WAIT_INTERVAL_SECONDS, $effectiveMax);
+
         $deadline = $this->now() + ($timeoutSeconds ?? self::WAIT_TIMEOUT_SECONDS);
         $deadlineFromRecord = $timeoutSeconds !== null;
-        $interval = self::WAIT_INTERVAL_SECONDS;
+        $consecutiveErrors = 0;
 
         while (true) {
             $remaining = $deadline - $this->now();
@@ -1735,57 +2006,103 @@ final class SparkRayClient
             }
 
             $task = null;
+            $pollHint = null;
             try {
-                // Each poll is clamped to the remaining budget, retries included.
-                $task = $this->getTask($id, min($this->requestTimeoutSeconds, $remaining));
-            } catch (SparkRayTimeoutError) {
-                // One poll timing out is not this wait failing: while budget remains, poll again.
+                // Single non-retried poll: waitForTerminal owns backoff and Retry-After directly,
+                // avoiding 3x inner retry amplification during 429/503 storms.
+                [$task, $pollHint] = $this->pollTask($id, min($this->requestTimeoutSeconds, $remaining));
+            } catch (SparkRayTimeoutError $error) {
+                // One poll timing out is not this wait failing: back off while budget remains.
+                $consecutiveErrors++;
+                $remainingAfter = max(0.0, $deadline - $this->now());
+                $errorBase = min(self::POLL_ERROR_CAP_SECONDS, self::POLL_ERROR_BASE_SECONDS * (2 ** ($consecutiveErrors - 1)));
+                $pause = max($this->jitter(min($interval, $effectiveMax)), $this->jitter($errorBase));
+                $delay = min($pause, $remainingAfter);
+                if ($delay > 0.0) {
+                    $this->sleep($delay);
+                }
+                $interval = min($interval * 1.5, $effectiveMax);
+                continue;
             } catch (SparkRayError $error) {
                 $transient = $error instanceof SparkRayTransportError || $error->isRetryable();
-                if (!$transient || ($error->retryAfterSeconds ?? 0.0) > $this->maxRetryAfterSeconds) {
+                if (!$transient) {
                     throw $error;
                 }
-                // request() already spent its own retries, or handed back a Retry-After longer than
-                // the one poll had left. Inside this wait that is still one poll that did not land:
-                // wait as asked (within the budget) and poll again.
-                $pause = $error->retryAfterSeconds ?? $this->jitter($interval);
-                $this->sleep(min($pause, max(0.0, $deadline - $this->now())));
+                $consecutiveErrors++;
+                $remainingAfter = max(0.0, $deadline - $this->now());
+                $errorBase = min(self::POLL_ERROR_CAP_SECONDS, self::POLL_ERROR_BASE_SECONDS * (2 ** ($consecutiveErrors - 1)));
+                $errorDelay = $this->jitter($errorBase);
+                $pollDelay = $this->jitter(min($interval, $effectiveMax));
+                $retryAfter = $error->retryAfterSeconds;
+
+                if ($retryAfter !== null) {
+                    // Never violate Retry-After. If waiting it out leaves no budget for another
+                    // poll, stop immediately and raise SparkRayWaitTimeoutError with the task ID.
+                    if ($retryAfter > $remainingAfter - self::MIN_POLL_BUDGET_SECONDS) {
+                        break;
+                    }
+                    $retryWait = min(
+                        $this->retryAfterWithJitter($retryAfter),
+                        max($retryAfter, $remainingAfter - self::MIN_POLL_BUDGET_SECONDS),
+                    );
+                    if ($consecutiveErrors >= 2) {
+                        $pause = max($retryWait, $errorDelay);
+                    } elseif ($retryAfter > 0.0) {
+                        $pause = $retryWait;
+                    } else {
+                        $pause = max($pollDelay, $errorDelay);
+                    }
+                } else {
+                    $pause = max($pollDelay, $errorDelay);
+                }
+
+                $delay = min($pause, $remainingAfter);
+                if ($delay > 0.0) {
+                    $this->sleep($delay);
+                }
+                $interval = min($interval * 1.5, $effectiveMax);
                 continue;
             }
 
-            if ($task !== null) {
-                if (!$deadlineFromRecord) {
-                    $recordDeadline = self::parseTime($task['deadlineAt'] ?? null);
-                    if ($recordDeadline !== null) {
-                        $deadline = $recordDeadline + self::WAIT_GRACE_SECONDS;
-                        $deadlineFromRecord = true;
-                    }
-                }
-                if ($onUpdate !== null) {
-                    $onUpdate($task);
-                }
-
-                $raw = is_string($task['state'] ?? null) ? $task['state'] : '';
-                $state = TaskState::tryFrom($raw);
-                if ($state === null) {
-                    // An unknown state is not treated as terminal: calling it finished would
-                    // silently discard a task that is still running.
-                    throw new SparkRayError(sprintf('unknown task state "%s"', $raw), status: 200);
-                }
-                if ($state->isTerminal() && !self::hasPendingAssets($task)) {
-                    if ($raiseOnFailure && $state !== TaskState::Succeeded) {
-                        throw new SparkRayTaskFailedError($task);
-                    }
-
-                    return $task;
+            $consecutiveErrors = 0;
+            if (!$deadlineFromRecord) {
+                $recordDeadline = self::parseTime($task['deadlineAt'] ?? null);
+                if ($recordDeadline !== null) {
+                    $deadline = $recordDeadline + self::WAIT_GRACE_SECONDS;
+                    $deadlineFromRecord = true;
                 }
             }
+            if ($onUpdate !== null) {
+                $onUpdate($task);
+            }
 
-            $delay = min($this->jitter($interval), self::MAX_WAIT_INTERVAL_SECONDS, max(0.0, $deadline - $this->now()));
-            if ($delay > 0) {
+            $raw = is_string($task['state'] ?? null) ? $task['state'] : '';
+            $state = TaskState::tryFrom($raw);
+            if ($state === null) {
+                // An unknown state is not treated as terminal: calling it finished would
+                // silently discard a task that is still running.
+                throw new SparkRayError(sprintf('unknown task state "%s"', $raw), status: 200);
+            }
+            if ($state->isTerminal() && !self::hasPendingAssets($task)) {
+                if ($raiseOnFailure && $state !== TaskState::Succeeded) {
+                    throw new SparkRayTaskFailedError($task);
+                }
+
+                return $task;
+            }
+
+            $remainingAfter = max(0.0, $deadline - $this->now());
+            if ($pollHint !== null && !$customInterval && !$customMaxInterval) {
+                $rawDelay = $this->hintJitter($pollHint);
+            } else {
+                // Clamp before jittering so polling at the ceiling still spreads across workers.
+                $rawDelay = $this->jitter(min($interval, $effectiveMax));
+            }
+            $delay = min($rawDelay, $remainingAfter);
+            if ($delay > 0.0) {
                 $this->sleep($delay);
             }
-            $interval = min($interval * 1.5, self::MAX_WAIT_INTERVAL_SECONDS);
+            $interval = min($interval * 1.5, $effectiveMax);
         }
 
         throw new SparkRayWaitTimeoutError(
@@ -2847,6 +3164,34 @@ final class SparkRayClient
         bool $pricing = false,
         ?string $capability = null,
     ): mixed {
+        return $this->sendApiRequest(
+            $method,
+            $path,
+            $body,
+            $headers,
+            $retryable,
+            $timeoutSeconds,
+            $pricing,
+            $capability,
+        )[0];
+    }
+
+    /**
+     * @param array<string,mixed>|null $body
+     * @param array<string,string>     $headers
+     *
+     * @return array{0: mixed, 1: HttpResponse}
+     */
+    private function sendApiRequest(
+        string $method,
+        string $path,
+        ?array $body = null,
+        array $headers = [],
+        bool $retryable = false,
+        ?float $timeoutSeconds = null,
+        bool $pricing = false,
+        ?string $capability = null,
+    ): array {
         $requestHeaders = [
             'Accept' => 'application/json',
             'Authorization' => 'Bearer ' . $this->apiKey,
@@ -2931,10 +3276,10 @@ final class SparkRayClient
             $httpOk = $response->status >= 200 && $response->status < 300;
             if ($httpOk && $isObject && !isset($decoded['error'])) {
                 if ($bare) {
-                    return $decoded;
+                    return [$decoded, $response];
                 }
                 if (($decoded['code'] ?? null) === 200) {
-                    return self::envelopeData($response, $decoded);
+                    return [self::envelopeData($response, $decoded), $response];
                 }
             }
             $error = self::errorFor($response, $isObject ? $decoded : null, $pricing, $capability);
@@ -2947,17 +3292,21 @@ final class SparkRayClient
             // to the caller, who can schedule the retry, rather than holding a PHP process asleep.
             // The same goes for a wait longer than this call has left: sleeping out the budget
             // would end in a local timeout in place of what the server actually said.
+            $left = $deadline - $this->now();
             if ($error->retryAfterSeconds !== null && (
                 $error->retryAfterSeconds > $this->maxRetryAfterSeconds
-                || $error->retryAfterSeconds > $deadline - $this->now()
+                || $error->retryAfterSeconds > $left
             )) {
                 throw $error;
             }
             $lastError = $error;
-            $this->sleep(min(
-                $this->retryDelay($attempt, $error->retryAfterSeconds),
-                max(0.0, $deadline - $this->now()),
-            ));
+            $delay = $this->retryDelay($attempt, $error->retryAfterSeconds);
+            if ($error->retryAfterSeconds !== null) {
+                $delay = min($delay, max($error->retryAfterSeconds, $left));
+            } else {
+                $delay = min($delay, max(0.0, $left));
+            }
+            $this->sleep($delay);
         }
 
         throw $lastError ?? new SparkRayError('the request failed after all retries');
@@ -3132,31 +3481,94 @@ final class SparkRayClient
             return null;
         }
         if (preg_match('/^\d+(?:\.\d+)?$/', $trimmed) === 1) {
-            return max(0.0, (float) $trimmed);
+            $whole = ltrim(explode('.', $trimmed, 2)[0], '0');
+            if (strlen($whole) > 9) {
+                return self::MAX_PARSED_RETRY_AFTER_SECONDS;
+            }
+
+            return min(self::MAX_PARSED_RETRY_AFTER_SECONDS, max(0.0, (float) $trimmed));
         }
         $timestamp = strtotime($trimmed);
 
-        return $timestamp === false ? null : max(0.0, (float) ($timestamp - time()));
+        return $timestamp === false
+            ? null
+            : min(self::MAX_PARSED_RETRY_AFTER_SECONDS, max(0.0, (float) ($timestamp - time())));
+    }
+
+    /**
+     * Parse `X-SparkRay-Poll-After-Ms` into safely clamped seconds, or null.
+     */
+    private static function parsePollAfterMs(?string $value): ?float
+    {
+        if ($value === null) {
+            return null;
+        }
+        $trimmed = trim($value);
+        if ($trimmed === '' || preg_match('/^\d+(?:\.\d+)?$/', $trimmed) !== 1) {
+            return null;
+        }
+        $whole = ltrim(explode('.', $trimmed, 2)[0], '0');
+        if (strlen($whole) > 9) {
+            return self::POLL_HINT_MAX_SECONDS;
+        }
+        $ms = (float) $trimmed;
+        if (!is_finite($ms) || $ms <= 0.0) {
+            return null;
+        }
+        if ($ms >= self::POLL_HINT_MAX_SECONDS * 1000.0) {
+            return self::POLL_HINT_MAX_SECONDS;
+        }
+
+        return max(self::POLL_HINT_MIN_SECONDS, $ms / 1000.0);
     }
 
     /**
      * Exponential backoff with jitter (base 0.5 s, cap 8 s by default), or the
-     * server's `Retry-After` when it sent one. The caller has already refused
-     * a `Retry-After` above `maxRetryAfterSeconds`.
+     * server's `Retry-After` with positive jitter (+0..20%) when it sent one.
+     * The caller has already refused a `Retry-After` above `maxRetryAfterSeconds`.
      */
     private function retryDelay(int $attempt, ?float $retryAfterSeconds): float
     {
         if ($retryAfterSeconds !== null) {
-            return min($retryAfterSeconds, $this->maxRetryAfterSeconds);
+            return $this->retryAfterWithJitter($retryAfterSeconds);
         }
 
-        return min($this->jitter($this->retryBaseDelaySeconds * (2 ** $attempt)), $this->maxRetryDelaySeconds);
+        $base = min($this->retryBaseDelaySeconds * (2 ** $attempt), $this->maxRetryDelaySeconds);
+
+        return $this->jitter($base);
+    }
+
+    /** Positive jitter (+0..20%) on `Retry-After` so a fleet does not stampede together. */
+    private function retryAfterWithJitter(float $retryAfterSeconds): float
+    {
+        if ($retryAfterSeconds <= 0.0) {
+            return 0.0;
+        }
+
+        $clamped = min($retryAfterSeconds, self::MAX_PARSED_RETRY_AFTER_SECONDS);
+
+        return $clamped * (1.0 + $this->randomFraction() * 0.2);
     }
 
     /** ±25% so a fleet of workers does not retry in lockstep. */
     private function jitter(float $seconds): float
     {
-        return $seconds * (0.75 + (mt_rand() / mt_getrandmax()) * 0.5);
+        return $seconds * (0.75 + $this->randomFraction() * 0.5);
+    }
+
+    /** ±10% small jitter applied to server poll-after hints. */
+    private function hintJitter(float $seconds): float
+    {
+        return $seconds * (0.9 + $this->randomFraction() * 0.2);
+    }
+
+    private function randomFraction(): float
+    {
+        if ($this->randomizer !== null) {
+            return max(0.0, min(1.0, (float) ($this->randomizer)()));
+        }
+
+        return mt_rand() / mt_getrandmax();
     }
 
     private function now(): float

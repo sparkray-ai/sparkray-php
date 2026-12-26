@@ -1099,7 +1099,8 @@ $client = new SparkRayClient(transport: $t, requestTimeoutSeconds: 2.0,
     sleeper: static function (float $s) use (&$slept): void { $slept[] = $s; });
 $final = $client->waitForTerminal('t');
 check('a wait survives a Retry-After longer than one poll', $final['state'] === 'succeeded' && count($t->calls) === 2);
-check('the wait honoured that Retry-After', in_array(3.0, $slept, true), json_encode($slept));
+check('the wait honoured that Retry-After with positive jitter',
+    count($slept) === 1 && $slept[0] >= 3.0 && $slept[0] <= 3.6, json_encode($slept));
 $t = new FakeTransport([errorEnvelope(404, 404, 'not found')]);
 try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->waitForTerminal('t'); check('a 404 still ends the wait', false); }
 catch (SparkRayTimeoutError $e) { check('a 404 still ends the wait', false, 'it became a timeout'); }

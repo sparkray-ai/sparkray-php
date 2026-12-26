@@ -235,13 +235,15 @@ check('a 429 without Retry-After is retried after a jittered 0.5 s backoff',
 $slept = [];
 $t = new ScriptedTransport([v1Error(429, 'rate_limit_error', 'rate_limit_exceeded', 'slow', ['retry-after' => '30']), bare(['ok' => true])]);
 call(new SparkRayClient(transport: $t, sleeper: $recordSleep, requestTimeoutSeconds: 120.0), 'GET', '/v1/tasks');
-check('a Retry-After of 30 s is honoured exactly', $slept === [30.0], json_encode($slept));
+check('a Retry-After of 30 s is honoured with positive jitter (+0..20%)',
+    count($slept) === 1 && $slept[0] >= 30.0 && $slept[0] <= 36.0, json_encode($slept));
 [$e, $calls] = failure([v1Error(429, 'rate_limit_error', 'rate_limit_exceeded', 'slow', ['retry-after' => '61']), bare([])]);
 check('a Retry-After above 60 s is surfaced, not slept through', $e instanceof SparkRayRateLimitError && $calls === 1 && $e->retryAfterSeconds === 61.0);
 $slept = [];
 $t = new ScriptedTransport(array_merge(array_fill(0, 6, envError(503, 503, 'busy')), [env([])]));
 call(new SparkRayClient(transport: $t, sleeper: $recordSleep, maxRetries: 6, requestTimeoutSeconds: 600.0), 'GET', '/api/v1/usage');
-check('backoff grows and is capped at 8 s', count($slept) === 6 && max($slept) <= 8.0 && $slept[5] === 8.0 && $slept[0] < 1.0, json_encode($slept));
+check('backoff grows and caps base at 8 s with jitter applied after capping',
+    count($slept) === 6 && $slept[5] >= 6.0 && $slept[5] <= 10.0 && $slept[0] < 1.0, json_encode($slept));
 $t = new ScriptedTransport(array_fill(0, 3, envError(503, 503, 'busy')));
 try { call(new SparkRayClient(transport: $t, sleeper: $noSleep), 'GET', '/api/v1/usage'); } catch (SparkRayError) {}
 check('the default is two retries', count($t->calls) === 3);
@@ -395,10 +397,160 @@ catch (\SparkRay\SparkRayWaitTimeoutError $e) {
 $slept = [];
 $running = $runningPast;
 $running['deadlineAt'] = '2099-01-01T00:00:00Z';
-$t = new ScriptedTransport([bare($running), bare($running), bare($running), bare($running), bare($running), bare($done)]);
-(new SparkRayClient(transport: $t, sleeper: $recordSleep))->waitForTerminal('sr_1');
-check('polling starts near 2 s and backs off to at most 5 s',
-    count($slept) === 5 && $slept[0] >= 1.5 && $slept[0] <= 2.5 && max($slept) <= 5.0, json_encode($slept));
+$t = new ScriptedTransport([
+    bare($running), bare($running), bare($running), bare($running),
+    bare($running), bare($running), bare($running), bare($running),
+    bare($done),
+]);
+(new SparkRayClient(transport: $t, sleeper: $recordSleep, randomizer: static fn (): float => 0.5))->waitForTerminal('sr_1');
+check('polling stays snappy for first 15 s (2 -> 3 -> 4.5) and backs off progressively to 20 s',
+    $slept === [2.0, 3.0, 4.5, 6.75, 10.125, 15.1875, 20.0, 20.0], json_encode($slept));
+
+// Jitter must NOT be flattened to a flat cap at 20 s.
+foreach ([[0.0, 15.0], [1.0, 25.0]] as [$randVal, $expectedCap]) {
+    $slept = [];
+    $t = new ScriptedTransport([
+        bare($running), bare($running), bare($running), bare($running),
+        bare($running), bare($running), bare($running), bare($done),
+    ]);
+    (new SparkRayClient(transport: $t, sleeper: $recordSleep, randomizer: static fn (): float => $randVal))->waitForTerminal('sr_1');
+    check("jitter at 20 s cap is not flattened (rand=$randVal -> $expectedCap)",
+        abs($slept[count($slept) - 1] - $expectedCap) < 1e-6, json_encode($slept));
+}
+
+// Zero inner 3x getTask retry amplification during waitForTerminal, plus Retry-After > 60s with positive jitter.
+$slept = [];
+$t = new ScriptedTransport([
+    v1Error(429, 'rate_limit_error', 'rate_limit_exceeded', 'slow down', ['retry-after' => '120']),
+    envError(503, 503, 'busy'),
+    bare($done),
+]);
+$final = (new SparkRayClient(transport: $t, sleeper: $recordSleep, maxRetries: 2, randomizer: static fn (): float => 0.5))
+    ->waitForTerminal('sr_1', timeoutSeconds: 600.0);
+check('waitForTerminal disables inner getTask 3x retries on 429/503',
+    $final['state'] === 'succeeded' && count($t->calls) === 3, 'calls=' . count($t->calls));
+check('waitForTerminal honours Retry-After: 120 with positive jitter (+0..20%)',
+    count($slept) === 2 && abs($slept[0] - 132.0) < 1e-6 && abs($slept[1] - 6.0) < 1e-6, json_encode($slept));
+
+// HTTP-date Retry-After is also honoured with positive jitter inside waitForTerminal.
+$slept = [];
+$futureDate = gmdate('D, d M Y H:i:s', time() + 90) . ' GMT';
+$t = new ScriptedTransport([
+    v1Error(429, 'rate_limit_error', 'rate_limit_exceeded', 'slow', ['retry-after' => $futureDate]),
+    bare($done),
+]);
+$final = (new SparkRayClient(transport: $t, sleeper: $recordSleep, maxRetries: 2, randomizer: static fn (): float => 1.0))
+    ->waitForTerminal('sr_1', timeoutSeconds: 600.0);
+check('waitForTerminal honours HTTP-date Retry-After with positive jitter',
+    $final['state'] === 'succeeded' && count($t->calls) === 2 && count($slept) === 1 && $slept[0] >= 100.0 && $slept[0] <= 112.0,
+    json_encode($slept));
+
+// Retry-After longer than remaining wait budget stops without violating Retry-After.
+$slept = [];
+$t = new ScriptedTransport([
+    v1Error(429, 'rate_limit_error', 'rate_limit_exceeded', 'slow', ['retry-after' => '120']),
+    bare($done),
+]);
+try {
+    (new SparkRayClient(transport: $t, sleeper: $recordSleep, randomizer: static fn (): float => 0.5))
+        ->waitForTerminal('sr_budget', timeoutSeconds: 30.0);
+    check('Retry-After beyond wait deadline stops cleanly with SparkRayWaitTimeoutError', false);
+} catch (\SparkRay\SparkRayWaitTimeoutError $e) {
+    check('Retry-After beyond wait deadline stops cleanly with SparkRayWaitTimeoutError',
+        $e->taskId === 'sr_budget' && count($t->calls) === 1 && $slept === [],
+        'calls=' . count($t->calls) . ' slept=' . json_encode($slept));
+}
+
+// Custom caller intervals are strictly honoured, including overriding server hint when intervalSeconds is set.
+$slept = [];
+$t = new ScriptedTransport([
+    bare($running), bare($running), bare($running), bare($running), bare($running), bare($done),
+]);
+(new SparkRayClient(transport: $t, sleeper: $recordSleep, randomizer: static fn (): float => 0.5))
+    ->waitForTerminal('sr_1', timeoutSeconds: 600.0, intervalSeconds: 1.0, maxIntervalSeconds: 3.0);
+check('custom intervalSeconds and maxIntervalSeconds are strictly honoured',
+    $slept === [1.0, 1.5, 2.25, 3.0, 3.0], json_encode($slept));
+
+$slept = [];
+$t = new ScriptedTransport([
+    bare($running, 200, ['x-sparkray-poll-after-ms' => '15000']),
+    bare($running, 200, ['x-sparkray-poll-after-ms' => '15000']),
+    bare($done),
+]);
+(new SparkRayClient(transport: $t, sleeper: $recordSleep, randomizer: static fn (): float => 0.5))
+    ->waitForTerminal('sr_1', timeoutSeconds: 60.0, intervalSeconds: 0.5, maxIntervalSeconds: 0.5);
+check('explicit intervalSeconds overrides server poll hint', $slept === [0.5, 0.5], json_encode($slept));
+
+// Explicit maxIntervalSeconds also ignores X-SparkRay-Poll-After-Ms, while 429 Retry-After is STILL obeyed!
+$slept = [];
+$t = new ScriptedTransport([
+    bare($running, 200, ['x-sparkray-poll-after-ms' => '15000']),
+    v1Error(429, 'rate_limit_error', 'rate_limit_exceeded', 'slow', ['retry-after' => '10']),
+    bare($done),
+]);
+(new SparkRayClient(transport: $t, sleeper: $recordSleep, randomizer: static fn (): float => 0.5))
+    ->waitForTerminal('sr_1', timeoutSeconds: 120.0, maxIntervalSeconds: 4.0);
+check('explicit maxIntervalSeconds ignores server poll hint while still obeying Retry-After',
+    count($slept) === 2 && abs($slept[0] - 2.0) < 1e-6 && abs($slept[1] - 11.0) < 1e-6, json_encode($slept));
+
+// Transient non-JSON HTML 502/503/504 gateway responses during waitForTerminal are retried cleanly.
+$slept = [];
+$t = new ScriptedTransport([
+    new HttpResponse(502, ['content-type' => 'text/html'], '<html>Bad Gateway</html>'),
+    new HttpResponse(503, ['content-type' => 'text/html', 'retry-after' => '12'], '<html>Unavailable</html>'),
+    new HttpResponse(504, ['content-type' => 'text/html'], '<html>Gateway Timeout</html>'),
+    bare($done),
+]);
+$final = (new SparkRayClient(transport: $t, sleeper: $recordSleep, maxRetries: 2, randomizer: static fn (): float => 0.5))
+    ->waitForTerminal('sr_html', timeoutSeconds: 300.0);
+check('HTML 502/503/504 during waitForTerminal are retried and honour Retry-After',
+    $final['state'] === 'succeeded' && count($t->calls) === 4
+    && count($slept) === 3 && abs($slept[0] - 3.0) < 1e-6 && abs($slept[1] - 13.2) < 1e-6 && abs($slept[2] - 12.0) < 1e-6,
+    'calls=' . count($t->calls) . ' slept=' . json_encode($slept));
+
+// Huge numeric Retry-After and X-SparkRay-Poll-After-Ms clamp cleanly without overflow.
+$hugeDigits = str_repeat('9', 400);
+$parseRetry = new ReflectionMethod(SparkRayClient::class, 'parseRetryAfter');
+$parseHint = new ReflectionMethod(SparkRayClient::class, 'parsePollAfterMs');
+$hugeRetry = $parseRetry->invoke(null, $hugeDigits);
+$hugeHint = $parseHint->invoke(null, $hugeDigits);
+check('huge numeric Retry-After and X-SparkRay-Poll-After-Ms clamp without overflow',
+    is_float($hugeRetry) && is_finite($hugeRetry) && $hugeRetry === 31536000.0 && $hugeHint === 30.0,
+    var_export([$hugeRetry, $hugeHint], true));
+
+// X-SparkRay-Poll-After-Ms hint header is honoured and safely clamped to [0.5s, 30s].
+$slept = [];
+$t = new ScriptedTransport([
+    bare($running, 200, ['x-sparkray-poll-after-ms' => '12000']),
+    bare($running, 200, ['x-sparkray-poll-after-ms' => '100']),
+    bare($running, 200, ['x-sparkray-poll-after-ms' => '999999']),
+    bare($running, 200, ['x-sparkray-poll-after-ms' => 'invalid']),
+    bare($done),
+]);
+(new SparkRayClient(transport: $t, sleeper: $recordSleep, randomizer: static fn (): float => 0.5))
+    ->waitForTerminal('sr_1', timeoutSeconds: 600.0);
+check('X-SparkRay-Poll-After-Ms hint is honoured and clamped safely',
+    count($slept) === 4 && $slept[0] === 12.0 && $slept[1] === 0.5 && $slept[2] === 30.0 && abs($slept[3] - 6.75) < 1e-6,
+    json_encode($slept));
+
+// Validation rejects non-positive or inverted custom poll intervals.
+foreach ([
+    ['intervalSeconds' => 0.0, 'maxIntervalSeconds' => null],
+    ['intervalSeconds' => 5.0, 'maxIntervalSeconds' => 2.0],
+] as $badIntervals) {
+    $t = new ScriptedTransport([]);
+    try {
+        (new SparkRayClient(transport: $t, sleeper: $noSleep))->waitForTerminal(
+            'sr_1',
+            intervalSeconds: $badIntervals['intervalSeconds'],
+            maxIntervalSeconds: $badIntervals['maxIntervalSeconds'],
+        );
+        check('invalid poll intervals are refused locally', false);
+    } catch (InvalidArgumentException) {
+        check('invalid poll intervals are refused locally', $t->calls === []);
+    }
+}
+
 $t = new ScriptedTransport([envError(503, 503, 'busy'), envError(503, 503, 'busy'), envError(503, 503, 'busy'), bare($done)]);
 $final = (new SparkRayClient(transport: $t, sleeper: $noSleep))->waitForTerminal('sr_1', timeoutSeconds: 60.0);
 check('transient poll errors are retried inside the wait', $final['state'] === 'succeeded' && count($t->calls) === 4);
