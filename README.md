@@ -157,7 +157,7 @@ Terminal and downloadable are separate facts: a finished task whose content was 
 
 ### Waiting
 
-`waitForTerminal()` polls `GET /v1/tasks/{id}` from about two seconds, backing off to five, until the
+`waitForTerminal()` polls `GET /v1/tasks/{id}` from about two seconds, backing off progressively to twenty, until the
 state is `succeeded`, `failed`, `expired` or `canceled`. Without `timeoutSeconds` it waits until the
 task's `deadlineAt` plus 60 seconds. Transient poll errors are retried inside that budget.
 

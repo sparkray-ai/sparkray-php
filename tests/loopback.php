@@ -212,9 +212,107 @@ $pooled->close();
 check('close() releases every idle CurlHandle', $pooled->idleHandleCount() === 0);
 try {
     $pooled->send('GET', "http://127.0.0.1:{$port}/oversized?bytes=" . (8 * 1024 * 1024 + 65536), [], null, 10.0);
-} catch (\SparkRay\SparkRayTransportError) {
+} catch (\SparkRay\SparkRayTransportError $e) {
+    check('oversized abort marks SparkRayTransportError as non-retryable', !$e->isRetryable());
 }
 check('aborted oversized transfer does not return handle to idle pool', $pooled->idleHandleCount() === 0);
+
+// Large (>8 MiB) SSE stream via collectStream completes in full on both CurlTransport and StreamTransport.
+foreach (['CurlTransport' => new CurlTransport(), 'StreamTransport' => new StreamTransport()] as $name => $tr) {
+    $streamClient = new SparkRayClient(baseUrl: $base, transport: $tr, sleeper: static fn (float $s) => usleep(1000));
+    $streamRes = $streamClient->collectStream('pub/text-model/chat', ['messages' => [['role' => 'user', 'content' => 'hi']]]);
+    check("$name: collectStream completes >8 MiB SSE stream without truncation",
+        strlen($streamRes->text) === 750 * 12000 && $streamRes->taskId === 'sr_stream_big',
+        'len=' . strlen($streamRes->text));
+}
+
+// Non-idempotent POST without Idempotency-Key must NOT be silently resent by libcurl when the
+// server reads the full POST and closes the socket with zero bytes after a warm keep-alive GET.
+echo "non-idempotent POST disconnect guard\n";
+$postCountFile = tempnam(sys_get_temp_dir(), 'srpost');
+file_put_contents($postCountFile, '0');
+$kaScript = tempnam(sys_get_temp_dir(), 'srkasrv') . '.php';
+file_put_contents($kaScript, <<<'PHPSRV'
+<?php
+$port = (int) $argv[1];
+$countFile = $argv[2];
+$srv = stream_socket_server("tcp://127.0.0.1:$port", $errno, $errstr);
+if ($srv === false) { exit(1); }
+$deadline = microtime(true) + 5.0;
+while (microtime(true) < $deadline) {
+    $conn = @stream_socket_accept($srv, 0.5);
+    if ($conn === false) { continue; }
+    stream_set_timeout($conn, 2);
+    while (!feof($conn)) {
+        $reqLine = fgets($conn);
+        if ($reqLine === false || trim($reqLine) === '') { break; }
+        $contentLength = 0;
+        while (($hdr = fgets($conn)) !== false) {
+            if ($hdr === "\r\n" || $hdr === "\n") { break; }
+            if (stripos($hdr, 'content-length:') === 0) {
+                $contentLength = (int) trim(substr($hdr, 15));
+            }
+        }
+        $read = 0;
+        while ($read < $contentLength && !feof($conn)) {
+            $buf = fread($conn, $contentLength - $read);
+            if ($buf === false || $buf === '') { break; }
+            $read += strlen($buf);
+        }
+        if (str_starts_with($reqLine, 'GET ')) {
+            $body = '{"taskId":"warm","state":"succeeded"}';
+            fwrite($conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: " . strlen($body) . "\r\n\r\n" . $body);
+            fflush($conn);
+            continue;
+        }
+        if (str_starts_with($reqLine, 'POST ')) {
+            $n = ((int) @file_get_contents($countFile)) + 1;
+            file_put_contents($countFile, (string) $n);
+            // Close immediately after reading full POST with zero response bytes.
+            fclose($conn);
+            break;
+        }
+        fclose($conn);
+        break;
+    }
+}
+fclose($srv);
+PHPSRV
+);
+$kaProbe = @stream_socket_server('tcp://127.0.0.1:0', $kaErrno, $kaErrstr);
+if ($kaProbe !== false) {
+    $kaName = (string) stream_socket_get_name($kaProbe, false);
+    $kaPort = (int) substr($kaName, strrpos($kaName, ':') + 1);
+    fclose($kaProbe);
+    $kaProc = proc_open(
+        escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($kaScript) . ' ' . $kaPort . ' ' . escapeshellarg($postCountFile),
+        [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+        $kaPipes,
+    );
+    if (is_resource($kaProc)) {
+        for ($i = 0; $i < 40; $i++) {
+            $ready = @fsockopen('127.0.0.1', $kaPort, $e1, $e2, 0.1);
+            if ($ready !== false) { fclose($ready); break; }
+            usleep(50_000);
+        }
+        $kaCurl = new CurlTransport();
+        $kaClient = new SparkRayClient(baseUrl: "http://127.0.0.1:{$kaPort}", transport: $kaCurl, maxRetries: 0);
+        $warm = $kaClient->getTask('warm');
+        check('warm keep-alive GET succeeds before non-idempotent POST', ($warm['taskId'] ?? '') === 'warm');
+        try {
+            $kaClient->collectStream('m/chat', ['messages' => [['role' => 'user', 'content' => 'hi']]]);
+            check('early disconnect on non-idempotent collectStream raises transport error', false);
+        } catch (\SparkRay\SparkRayTransportError) {
+            check('early disconnect on non-idempotent collectStream raises transport error', true);
+        }
+        $postCount = (int) trim((string) file_get_contents($postCountFile));
+        check('libcurl sends non-idempotent POST without Idempotency-Key strictly ONCE', $postCount === 1, 'posts=' . $postCount);
+        @proc_terminate($kaProc);
+        @proc_close($kaProc);
+    }
+}
+@unlink($postCountFile);
+@unlink($kaScript);
 
 /* The upload leg: really PUT bytes at the loopback "storage", checking streaming and header
    forwarding one by one. */

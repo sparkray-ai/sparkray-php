@@ -118,6 +118,21 @@ if (str_ends_with($path, '/oversized')) {
     return;
 }
 
+// -- Large (>8 MiB) SSE stream: proves collectStream streams incrementally without 8 MiB truncation
+if (str_ends_with($path, '/jobs/stream')) {
+    http_response_code(200);
+    header('Content-Type: text/event-stream; charset=utf-8');
+    header('X-SparkRay-Task-Id: sr_stream_big');
+    header('X-SparkRay-Request-Id: req_stream_big');
+    $piece = str_repeat('a', 12000);
+    $line = 'data: ' . json_encode(['choices' => [['delta' => ['content' => $piece]]]]) . "\n\n";
+    for ($i = 0; $i < 750; $i++) { // >9 MiB total SSE payload
+        echo $line;
+    }
+    echo "data: [DONE]\n\n";
+    return;
+}
+
 // -- The /v1 surface answers with a bare object, never an envelope
 if (str_starts_with($path, '/v1/')) {
     http_response_code(200);

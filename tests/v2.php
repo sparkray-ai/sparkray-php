@@ -653,6 +653,48 @@ $t = new ScriptedTransport([]);
 try { (new SparkRayClient(transport: $t, sleeper: $noSleep))->collectStream('m', timeoutSeconds: 0.0); check('a non-positive stream timeout is refused', false); }
 catch (InvalidArgumentException) { check('a non-positive stream timeout is refused before any call', $t->calls === []); }
 
+// A >8 MiB SSE stream completes without hitting the JSON body ceiling.
+$bigChunkText = str_repeat('token ', 2048); // ~12 KiB per SSE event
+$bigLines = [];
+for ($i = 0; $i < 750; $i++) { // ~9 MiB total SSE payload
+    $bigLines[] = $chunk($bigChunkText);
+    $bigLines[] = '';
+}
+$bigLines[] = 'data: [DONE]';
+$bigSse = sse($bigLines);
+check('test SSE fixture really exceeds 8 MiB', strlen($bigSse->body) > SparkRayClient::MAX_RESPONSE_BYTES,
+    'bytes=' . strlen($bigSse->body));
+$t = new ScriptedTransport([$bigSse]);
+$bigResult = (new SparkRayClient(transport: $t, sleeper: $noSleep))->collectStream('pub/text-model/chat', $streamInput);
+check('a >8 MiB SSE stream completes in full without truncation',
+    strlen($bigResult->text) === 750 * strlen($bigChunkText) && count($bigResult->chunks) === 750 && $bigResult->taskId === 'sr_stream',
+    'len=' . strlen($bigResult->text) . ' chunks=' . count($bigResult->chunks));
+
+// A single SSE line exceeding 8 MiB throws SparkRayStreamError carrying taskId and partialText.
+$hugeLine = 'data: {"choices":[{"delta":{"content":"' . str_repeat('a', SparkRayClient::MAX_RESPONSE_BYTES + 64) . '"}}]}';
+[$e] = streamFailure([sse([$chunk('BeforeOverflow'), '', $hugeLine, '', 'data: [DONE]'])]);
+check('an oversized single SSE line raises SparkRayStreamError with taskId and partialText',
+    $e instanceof \SparkRay\SparkRayStreamError && !$e instanceof \SparkRay\SparkRayStreamInterruptedError
+    && $e->taskId === 'sr_stream' && $e->partialText === 'BeforeOverflow',
+    $e === null ? 'nothing thrown' : get_class($e) . ': ' . $e->getMessage());
+
+// Non-retryable SparkRayTransportError (e.g. response ceiling exceeded) is never retried in request() or waitForTerminal().
+$nonRetryable = new \SparkRay\SparkRayTransportError('response body exceeded ceiling', retryable: false);
+$t = new ScriptedTransport([$nonRetryable, bare($done)]);
+try {
+    (new SparkRayClient(transport: $t, sleeper: $noSleep, maxRetries: 2))->getTask('sr_1');
+    check('non-retryable transport error is not retried by getTask', false);
+} catch (\SparkRay\SparkRayTransportError $e) {
+    check('non-retryable transport error is not retried by getTask', count($t->calls) === 1 && !$e->isRetryable());
+}
+$t = new ScriptedTransport([$nonRetryable, bare($done)]);
+try {
+    (new SparkRayClient(transport: $t, sleeper: $noSleep, maxRetries: 2))->waitForTerminal('sr_1', timeoutSeconds: 60.0);
+    check('non-retryable transport error aborts waitForTerminal immediately', false);
+} catch (\SparkRay\SparkRayTransportError $e) {
+    check('non-retryable transport error aborts waitForTerminal immediately', count($t->calls) === 1);
+}
+
 $t = new ScriptedTransport([
     bare(['object' => 'list', 'data' => [['id' => 'model-1']]]),
     env(['bytes' => 12]), env(['items' => [], 'nextCursor' => 'b']),

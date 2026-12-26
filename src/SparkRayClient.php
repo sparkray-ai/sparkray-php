@@ -602,6 +602,35 @@ final class SparkRayPricingUnavailableError extends SparkRayServerError
  */
 final class SparkRayTransportError extends SparkRayError
 {
+    public function __construct(
+        string $message,
+        int $status = 0,
+        ?int $businessCode = null,
+        string $requestId = '',
+        ?float $retryAfterSeconds = null,
+        ?\Throwable $previous = null,
+        ?string $reason = null,
+        ?string $errorType = null,
+        ?string $errorCode = null,
+        private readonly bool $retryable = true,
+    ) {
+        parent::__construct(
+            $message,
+            $status,
+            $businessCode,
+            $requestId,
+            $retryAfterSeconds,
+            $previous,
+            $reason,
+            $errorType,
+            $errorCode,
+        );
+    }
+
+    public function isRetryable(): bool
+    {
+        return $this->retryable;
+    }
 }
 
 /**
@@ -868,13 +897,43 @@ interface Transport
 }
 
 /**
+ * Optional incremental streaming extension of {@see Transport} implemented by
+ * built-in transports so {@see SparkRayClient::collectStream()} can parse SSE
+ * streams line by line without applying the 8 MiB JSON body ceiling to the
+ * whole stream.
+ */
+interface StreamingTransport extends Transport
+{
+    /**
+     * @param array<string,string>                             $headers
+     * @param string|resource|null                             $body
+     * @param callable(string, int, array<string,string>):bool $onChunk Called for each received
+     *                                                                  chunk; return false to
+     *                                                                  abort early.
+     *
+     * @return array{0: int, 1: array<string,string>} Final HTTP status and lower-cased headers.
+     *
+     * @throws SparkRayTimeoutError
+     * @throws SparkRayTransportError
+     */
+    public function sendStream(
+        string $method,
+        string $url,
+        array $headers,
+        $body,
+        float $timeoutSeconds,
+        callable $onChunk,
+    ): array;
+}
+
+/**
  * ext-curl transport with persistent CurlHandle pooling, HTTP/2 negotiation,
  * transparent gzip/deflate decoding and a bounded response body ceiling.
  *
  * Preferred transport: it streams request bodies without buffering and reuses
  * TCP/TLS/HTTP2 connections across requests via a pool of idle handles.
  */
-final class CurlTransport implements Transport
+final class CurlTransport implements StreamingTransport
 {
     /** Default local ceiling on buffered response bodies (8 MiB). */
     public const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -884,6 +943,8 @@ final class CurlTransport implements Transport
 
     /** @var list<\CurlHandle> */
     private array $idleHandles = [];
+
+    private int $pid;
 
     private static ?bool $http2Supported = null;
 
@@ -901,6 +962,7 @@ final class CurlTransport implements Transport
         if ($this->maxIdleHandles < 0) {
             throw new \InvalidArgumentException('maxIdleHandles must not be negative');
         }
+        $this->pid = function_exists('getmypid') ? (int) getmypid() : 0;
     }
 
     public function __destruct()
@@ -919,7 +981,18 @@ final class CurlTransport implements Transport
     /** Number of idle handles currently pooled for connection reuse. */
     public function idleHandleCount(): int
     {
+        $this->resetIfForked();
+
         return count($this->idleHandles);
+    }
+
+    private function resetIfForked(): void
+    {
+        $current = function_exists('getmypid') ? (int) getmypid() : 0;
+        if ($current !== $this->pid) {
+            $this->idleHandles = [];
+            $this->pid = $current;
+        }
     }
 
     private static function supportsHttp2(): bool
@@ -936,8 +1009,26 @@ final class CurlTransport implements Transport
         return self::$http2Supported = ($features & CURL_VERSION_HTTP2) !== 0;
     }
 
+    /**
+     * Non-idempotent requests (POST/PATCH without an Idempotency-Key) must never
+     * reuse an idle keep-alive socket where libcurl's Curl_retry_request could
+     * silently resend the request after an early server disconnect.
+     *
+     * @param array<string,string> $lowerHeaders
+     */
+    private static function isNonIdempotentRequest(string $method, array $lowerHeaders): bool
+    {
+        $upper = strtoupper($method);
+        if (in_array($upper, ['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE'], true)) {
+            return false;
+        }
+
+        return !array_key_exists('idempotency-key', $lowerHeaders);
+    }
+
     private function checkoutHandle(): \CurlHandle
     {
+        $this->resetIfForked();
         // Popping removes the handle from the idle pool before use so re-entrant callers
         // (such as concurrent Fibers) never share a live CurlHandle.
         if ($this->idleHandles !== []) {
@@ -953,6 +1044,90 @@ final class CurlTransport implements Transport
         }
 
         return $handle;
+    }
+
+    /**
+     * @param array<string,string> $headers
+     * @param string|resource|null $body
+     * @param array<string,string> $responseHeaders
+     *
+     * @return array<int,mixed>
+     */
+    private function baseOptions(
+        string $method,
+        string $url,
+        array $headers,
+        $body,
+        float $timeoutSeconds,
+        array &$responseHeaders,
+    ): array {
+        $options = [
+            CURLOPT_URL => $url,
+            CURLOPT_CUSTOMREQUEST => $method,
+            CURLOPT_TIMEOUT_MS => max(1, (int) round($timeoutSeconds * 1000)),
+            CURLOPT_CONNECTTIMEOUT_MS => max(1, (int) round($this->connectTimeoutSeconds * 1000)),
+            // Never follow redirects: the API does not send 3xx, and a signed URL's redirect
+            // target is outside what the signature covers, so following one would send the bytes,
+            // headers and all, somewhere unverified.
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_HEADERFUNCTION => static function ($_handle, string $line) use (&$responseHeaders): int {
+                if (preg_match('#^HTTP/\d(?:\.\d)?\s+\d{3}#i', $line) === 1) {
+                    // Reset on each status line so 1xx or proxy CONNECT headers do not leak.
+                    $responseHeaders = [];
+
+                    return strlen($line);
+                }
+                $parts = explode(':', $line, 2);
+                if (count($parts) === 2) {
+                    $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
+                }
+
+                return strlen($line);
+            },
+        ];
+
+        if (self::supportsHttp2()) {
+            $options[CURLOPT_HTTP_VERSION] = CURL_HTTP_VERSION_2TLS;
+        }
+
+        $lowerHeaders = array_change_key_case($headers, CASE_LOWER);
+        if (!array_key_exists('accept-encoding', $lowerHeaders)) {
+            // Negotiate gzip/deflate automatically; libcurl decompresses before invoking
+            // CURLOPT_WRITEFUNCTION, so the response ceiling protects against zip bombs too.
+            $options[CURLOPT_ENCODING] = '';
+        }
+        if (self::isNonIdempotentRequest($method, $lowerHeaders)) {
+            // Prevent libcurl from reusing a potentially stale keep-alive socket and
+            // auto-resending a non-idempotent paid POST if the server disconnects early.
+            $options[CURLOPT_FRESH_CONNECT] = true;
+        }
+
+        $headerLines = [];
+        foreach ($headers as $name => $value) {
+            $headerLines[] = $name . ': ' . $value;
+        }
+        // Disable 100-continue. curl sends Expect: 100-continue automatically for large bodies,
+        // and a good many object-storage endpoints never answer it, costing a wasted second on
+        // every upload. An empty value after the colon is curl's convention for "remove this
+        // header", not for sending an empty one.
+        if (!array_key_exists('expect', $lowerHeaders)) {
+            $headerLines[] = 'Expect:';
+        }
+        $options[CURLOPT_HTTPHEADER] = $headerLines;
+
+        if (is_resource($body)) {
+            // Streaming upload: a 90 MiB video never enters memory.
+            $stat = fstat($body);
+            $options[CURLOPT_UPLOAD] = true;
+            $options[CURLOPT_INFILE] = $body;
+            $options[CURLOPT_INFILESIZE] = is_array($stat) ? (int) $stat['size'] : -1;
+        } elseif (is_string($body)) {
+            $options[CURLOPT_POSTFIELDS] = $body;
+        }
+
+        return $options;
     }
 
     public function send(
@@ -972,85 +1147,26 @@ final class CurlTransport implements Transport
             $bodyOverflow = false;
             $maxBytes = $this->maxResponseBytes;
 
-            $options = [
-                CURLOPT_URL => $url,
-                CURLOPT_CUSTOMREQUEST => $method,
-                CURLOPT_TIMEOUT_MS => max(1, (int) round($timeoutSeconds * 1000)),
-                CURLOPT_CONNECTTIMEOUT_MS => max(1, (int) round($this->connectTimeoutSeconds * 1000)),
-                // Never follow redirects: the API does not send 3xx, and a signed URL's redirect
-                // target is outside what the signature covers, so following one would send the bytes,
-                // headers and all, somewhere unverified.
-                CURLOPT_FOLLOWLOCATION => false,
-                CURLOPT_SSL_VERIFYPEER => true,
-                CURLOPT_SSL_VERIFYHOST => 2,
-                CURLOPT_HEADERFUNCTION => static function ($_handle, string $line) use (&$responseHeaders): int {
-                    if (preg_match('#^HTTP/\d(?:\.\d)?\s+\d{3}#i', $line) === 1) {
-                        // Reset on each status line so 1xx or proxy CONNECT headers do not leak.
-                        $responseHeaders = [];
+            $options = $this->baseOptions($method, $url, $headers, $body, $timeoutSeconds, $responseHeaders);
+            $options[CURLOPT_WRITEFUNCTION] = static function ($_handle, string $chunk) use (
+                &$chunks,
+                &$receivedBytes,
+                &$bodyOverflow,
+                $maxBytes,
+            ): int {
+                $length = strlen($chunk);
+                $receivedBytes += $length;
+                if ($maxBytes > 0 && $receivedBytes > $maxBytes) {
+                    $bodyOverflow = true;
 
-                        return strlen($line);
-                    }
-                    $parts = explode(':', $line, 2);
-                    if (count($parts) === 2) {
-                        $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
-                    }
+                    // Returning 0 aborts the transfer immediately with CURLE_WRITE_ERROR (23)
+                    // before buffering unbounded bytes in memory.
+                    return 0;
+                }
+                $chunks[] = $chunk;
 
-                    return strlen($line);
-                },
-                CURLOPT_WRITEFUNCTION => static function ($_handle, string $chunk) use (
-                    &$chunks,
-                    &$receivedBytes,
-                    &$bodyOverflow,
-                    $maxBytes,
-                ): int {
-                    $length = strlen($chunk);
-                    $receivedBytes += $length;
-                    if ($maxBytes > 0 && $receivedBytes > $maxBytes) {
-                        $bodyOverflow = true;
-
-                        // Returning 0 aborts the transfer immediately with CURLE_WRITE_ERROR (23)
-                        // before buffering unbounded bytes in memory.
-                        return 0;
-                    }
-                    $chunks[] = $chunk;
-
-                    return $length;
-                },
-            ];
-
-            if (self::supportsHttp2()) {
-                $options[CURLOPT_HTTP_VERSION] = CURL_HTTP_VERSION_2TLS;
-            }
-
-            $lowerHeaders = array_change_key_case($headers, CASE_LOWER);
-            if (!array_key_exists('accept-encoding', $lowerHeaders)) {
-                // Negotiate gzip/deflate automatically; libcurl decompresses before invoking
-                // CURLOPT_WRITEFUNCTION, so the 8 MiB ceiling protects against zip bombs too.
-                $options[CURLOPT_ENCODING] = '';
-            }
-
-            $headerLines = [];
-            foreach ($headers as $name => $value) {
-                $headerLines[] = $name . ': ' . $value;
-            }
-            // Disable 100-continue. curl sends Expect: 100-continue automatically for large bodies,
-            // and a good many object-storage endpoints never answer it, costing a wasted second on
-            // every upload. An empty value after the colon is curl's convention for "remove this
-            // header", not for sending an empty one.
-            if (!array_key_exists('expect', $lowerHeaders)) {
-                $headerLines[] = 'Expect:';
-            }
-            $options[CURLOPT_HTTPHEADER] = $headerLines;
-
-            if (is_resource($body)) {
-                // Streaming upload: a 90 MiB video never enters memory.
-                $stat = fstat($body);
-                $options[CURLOPT_UPLOAD] = true;
-                $options[CURLOPT_INFILE] = $body;
-                $options[CURLOPT_INFILESIZE] = is_array($stat) ? (int) $stat['size'] : -1;
-            } elseif (is_string($body)) {
-                $options[CURLOPT_POSTFIELDS] = $body;
-            }
+                return $length;
+            };
 
             curl_setopt_array($handle, $options);
             $ok = curl_exec($handle);
@@ -1059,10 +1175,13 @@ final class CurlTransport implements Transport
             $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
 
             if ($bodyOverflow) {
-                throw new SparkRayTransportError(sprintf(
-                    'response body exceeded the local %d-byte ceiling; refusing to buffer an unbounded response',
-                    $maxBytes,
-                ));
+                throw new SparkRayTransportError(
+                    sprintf(
+                        'response body exceeded the local %d-byte ceiling; refusing to buffer an unbounded response',
+                        $maxBytes,
+                    ),
+                    retryable: false,
+                );
             }
 
             if ($ok === false || $errorNumber !== 0) {
@@ -1096,6 +1215,78 @@ final class CurlTransport implements Transport
             // Reset immediately so CURLOPT_INFILE, CURLOPT_WRITEFUNCTION, CURLOPT_HEADERFUNCTION
             // and header lists are detached right away while libcurl keeps its connection cache.
             curl_reset($handle);
+            $this->resetIfForked();
+            if ($reusable && count($this->idleHandles) < $this->maxIdleHandles) {
+                $this->idleHandles[] = $handle;
+            }
+        }
+    }
+
+    public function sendStream(
+        string $method,
+        string $url,
+        array $headers,
+        $body,
+        float $timeoutSeconds,
+        callable $onChunk,
+    ): array {
+        $handle = $this->checkoutHandle();
+        $reusable = false;
+
+        try {
+            $responseHeaders = [];
+            $abortedByCallback = false;
+
+            $options = $this->baseOptions($method, $url, $headers, $body, $timeoutSeconds, $responseHeaders);
+            $options[CURLOPT_WRITEFUNCTION] = static function ($ch, string $chunk) use (
+                &$responseHeaders,
+                &$abortedByCallback,
+                $onChunk,
+            ): int {
+                if ($abortedByCallback) {
+                    return 0;
+                }
+                $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+                if ($onChunk($chunk, $status, $responseHeaders) === false) {
+                    $abortedByCallback = true;
+
+                    return 0;
+                }
+
+                return strlen($chunk);
+            };
+
+            curl_setopt_array($handle, $options);
+            $ok = curl_exec($handle);
+            $errorNumber = curl_errno($handle);
+            $errorMessage = curl_error($handle);
+            $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
+
+            if ($abortedByCallback) {
+                return [$status, $responseHeaders];
+            }
+
+            if ($ok === false || $errorNumber !== 0) {
+                if ($errorNumber === 28) {
+                    throw new SparkRayTimeoutError(sprintf(
+                        'the request exceeded the local %.1fs timeout (curl error 28: %s)',
+                        $timeoutSeconds,
+                        $errorMessage === '' ? 'unknown' : $errorMessage,
+                    ));
+                }
+                throw new SparkRayTransportError(sprintf(
+                    'network request failed (curl error %d: %s)',
+                    $errorNumber,
+                    $errorMessage === '' ? 'unknown' : $errorMessage,
+                ));
+            }
+
+            $reusable = true;
+
+            return [$status, $responseHeaders];
+        } finally {
+            curl_reset($handle);
+            $this->resetIfForked();
             if ($reusable && count($this->idleHandles) < $this->maxIdleHandles) {
                 $this->idleHandles[] = $handle;
             }
@@ -1116,7 +1307,7 @@ final class CurlTransport implements Transport
  *    libcurl honours. Behind an egress proxy, cURL works and this does not; set
  *    the `proxy` context option below if that is where you are.
  */
-final class StreamTransport implements Transport
+final class StreamTransport implements StreamingTransport
 {
     /** Default local ceiling on buffered response bodies (8 MiB). */
     public const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -1126,6 +1317,142 @@ final class StreamTransport implements Transport
         if ($this->maxResponseBytes < 0) {
             throw new \InvalidArgumentException('maxResponseBytes must not be negative');
         }
+    }
+
+    /**
+     * @param list<string> $responseHeaderLines
+     *
+     * @return array{0: int, 1: array<string,string>}
+     */
+    private static function parseResponseHeaders(array $responseHeaderLines): array
+    {
+        $status = 0;
+        $responseHeaders = [];
+        foreach ($responseHeaderLines as $line) {
+            if (preg_match('#^HTTP/\d(?:\.\d)?\s+(\d{3})#i', $line, $matches) === 1) {
+                // Take the last status line: through a proxy there may be a 1xx or CONNECT line
+                // ahead of it.
+                $status = (int) $matches[1];
+                $responseHeaders = [];
+                continue;
+            }
+            $parts = explode(':', $line, 2);
+            if (count($parts) === 2) {
+                $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
+            }
+        }
+
+        return [$status, $responseHeaders];
+    }
+
+    /**
+     * @param resource $stream
+     */
+    private static function applyRemainingTimeout($stream, float $deadline): bool
+    {
+        $remaining = $deadline - microtime(true);
+        if ($remaining <= 0.0) {
+            return false;
+        }
+        $seconds = (int) floor($remaining);
+        $micros = (int) round(($remaining - $seconds) * 1_000_000);
+        if ($seconds === 0 && $micros === 0) {
+            $micros = 1;
+        }
+        @stream_set_timeout($stream, $seconds, $micros);
+
+        return true;
+    }
+
+    /**
+     * Read from an HTTP stream while strictly enforcing a total wall-clock
+     * deadline, even against slow-drip chunked responses where PHP's dechunk
+     * stream filter would otherwise keep resetting per-read socket timeouts
+     * inside a single blocking fread().
+     *
+     * @param resource                      $stream
+     * @param callable(string): (bool|void) $onChunk Return false to stop early.
+     *
+     * @return array{timedOut: bool, readFailed: bool}
+     */
+    private static function readStreamLoop($stream, float $deadline, callable $onChunk): array
+    {
+        $nonBlocking = @stream_set_blocking($stream, false);
+        $canSelect = $nonBlocking;
+        $sleepUs = 1000;
+        $timedOut = false;
+        $readFailed = false;
+
+        try {
+            while (!feof($stream)) {
+                $remaining = $deadline - microtime(true);
+                if ($remaining <= 0.0) {
+                    $timedOut = true;
+                    break;
+                }
+                if (!$nonBlocking && !self::applyRemainingTimeout($stream, $deadline)) {
+                    $timedOut = true;
+                    break;
+                }
+                $chunk = fread($stream, 65536);
+                if ($chunk === false) {
+                    $readFailed = true;
+                    break;
+                }
+                if ($chunk !== '') {
+                    $sleepUs = 1000;
+                    if ($onChunk($chunk) === false) {
+                        break;
+                    }
+                    continue;
+                }
+                if (feof($stream)) {
+                    break;
+                }
+                if (!$nonBlocking) {
+                    if ((stream_get_meta_data($stream)['timed_out'] ?? false) === true || microtime(true) >= $deadline) {
+                        $timedOut = true;
+                        break;
+                    }
+                    continue;
+                }
+                $remaining = $deadline - microtime(true);
+                if ($remaining <= 0.0) {
+                    $timedOut = true;
+                    break;
+                }
+                if ($canSelect) {
+                    $read = [$stream];
+                    $write = null;
+                    $except = null;
+                    $seconds = (int) floor($remaining);
+                    $micros = max(1, (int) round(($remaining - $seconds) * 1_000_000));
+                    try {
+                        $ready = @stream_select($read, $write, $except, $seconds, $micros);
+                        if ($ready === false) {
+                            $canSelect = false;
+                        } else {
+                            continue;
+                        }
+                    } catch (\ValueError) {
+                        // Filtered HTTP streams (e.g. Transfer-Encoding: chunked with the
+                        // built-in dechunk filter) cannot be passed to stream_select().
+                        $canSelect = false;
+                    }
+                }
+                $remUs = (int) floor(($deadline - microtime(true)) * 1_000_000);
+                if ($remUs <= 0) {
+                    $timedOut = true;
+                    break;
+                }
+                usleep(min($sleepUs, $remUs));
+                $sleepUs = min($sleepUs * 2, 10000);
+            }
+        } finally {
+            fclose($stream);
+        }
+
+        return ['timedOut' => $timedOut, 'readFailed' => $readFailed];
     }
 
     public function send(
@@ -1174,6 +1501,7 @@ final class StreamTransport implements Transport
 
         $responseHeaderLines = [];
         $startedAt = microtime(true);
+        $deadline = $startedAt + $timeoutSeconds;
         // Warnings are suppressed with @ and the return value is used instead: a warning would
         // write the upstream address into the log.
         //
@@ -1186,6 +1514,7 @@ final class StreamTransport implements Transport
         $raw = false;
         $overflow = false;
         $timedOut = false;
+        $readFailed = false;
         if ($stream !== false) {
             $wrapperData = stream_get_meta_data($stream)['wrapper_data'] ?? [];
             if (is_array($wrapperData)) {
@@ -1194,46 +1523,44 @@ final class StreamTransport implements Transport
             $chunks = [];
             $receivedBytes = 0;
             $maxBytes = $this->maxResponseBytes;
-            $readFailed = false;
-            try {
-                while (!feof($stream)) {
-                    $chunk = fread($stream, 65536);
-                    if ($chunk === false) {
-                        $readFailed = true;
-                        break;
-                    }
-                    if ($chunk === '') {
-                        if ((stream_get_meta_data($stream)['timed_out'] ?? false) === true) {
-                            $timedOut = true;
-                            break;
-                        }
-                        continue;
-                    }
+            $outcome = self::readStreamLoop(
+                $stream,
+                $deadline,
+                static function (string $chunk) use (&$chunks, &$receivedBytes, &$overflow, $maxBytes): bool {
                     $receivedBytes += strlen($chunk);
                     if ($maxBytes > 0 && $receivedBytes > $maxBytes) {
                         $overflow = true;
-                        break;
+
+                        return false;
                     }
                     $chunks[] = $chunk;
-                }
-            } finally {
-                fclose($stream);
-            }
+
+                    return true;
+                },
+            );
+            $timedOut = $outcome['timedOut'];
+            $readFailed = $outcome['readFailed'];
             if (!$readFailed && !$overflow && !$timedOut) {
                 $raw = implode('', $chunks);
             }
         }
         if ($overflow) {
-            throw new SparkRayTransportError(sprintf(
-                'response body exceeded the local %d-byte ceiling; refusing to buffer an unbounded response',
-                $this->maxResponseBytes,
-            ));
+            throw new SparkRayTransportError(
+                sprintf(
+                    'response body exceeded the local %d-byte ceiling; refusing to buffer an unbounded response',
+                    $this->maxResponseBytes,
+                ),
+                retryable: false,
+            );
         }
         if ($timedOut) {
             throw new SparkRayTimeoutError(sprintf(
                 'the request exceeded the local %.1fs timeout (stream wrapper)',
                 $timeoutSeconds,
             ));
+        }
+        if ($readFailed) {
+            throw new SparkRayTransportError('network request failed while reading response (stream wrapper)');
         }
         if ($raw === false && $responseHeaderLines === []) {
             // The stream wrapper reports no error number, so the only usable signal is "no
@@ -1251,21 +1578,7 @@ final class StreamTransport implements Transport
             throw new SparkRayTransportError('network request failed (stream wrapper)');
         }
 
-        $status = 0;
-        $responseHeaders = [];
-        foreach ($responseHeaderLines as $line) {
-            if (preg_match('#^HTTP/\d(?:\.\d)?\s+(\d{3})#i', $line, $matches) === 1) {
-                // Take the last status line: through a proxy there may be a 1xx or CONNECT line
-                // ahead of it.
-                $status = (int) $matches[1];
-                $responseHeaders = [];
-                continue;
-            }
-            $parts = explode(':', $line, 2);
-            if (count($parts) === 2) {
-                $responseHeaders[strtolower(trim($parts[0]))] = trim($parts[1]);
-            }
-        }
+        [$status, $responseHeaders] = self::parseResponseHeaders($responseHeaderLines);
 
         $bodyText = is_string($raw) ? $raw : '';
         $encoding = strtolower(trim($responseHeaders['content-encoding'] ?? ''));
@@ -1273,21 +1586,107 @@ final class StreamTransport implements Transport
             $maxBytes = $this->maxResponseBytes;
             $decoded = $maxBytes > 0 ? @gzdecode($bodyText, $maxBytes + 1) : @gzdecode($bodyText);
             if ($decoded === false) {
-                throw new SparkRayTransportError(sprintf(
-                    'response body could not be decoded or exceeded the local %d-byte ceiling',
-                    $maxBytes,
-                ));
+                if ($status >= 400) {
+                    // Preserve upstream HTTP error status (e.g. a 502 proxy page with a
+                    // mismatched Content-Encoding header) so the caller can classify/retry it.
+                    return new HttpResponse($status, $responseHeaders, '');
+                }
+                throw new SparkRayTransportError(
+                    sprintf(
+                        'response body could not be decoded or exceeded the local %d-byte ceiling',
+                        $maxBytes,
+                    ),
+                    retryable: false,
+                );
             }
             if ($maxBytes > 0 && strlen($decoded) > $maxBytes) {
-                throw new SparkRayTransportError(sprintf(
-                    'response body exceeded the local %d-byte ceiling; refusing to buffer an unbounded response',
-                    $maxBytes,
-                ));
+                throw new SparkRayTransportError(
+                    sprintf(
+                        'response body exceeded the local %d-byte ceiling; refusing to buffer an unbounded response',
+                        $maxBytes,
+                    ),
+                    retryable: false,
+                );
             }
             $bodyText = $decoded;
         }
 
         return new HttpResponse($status, $responseHeaders, $bodyText);
+    }
+
+    public function sendStream(
+        string $method,
+        string $url,
+        array $headers,
+        $body,
+        float $timeoutSeconds,
+        callable $onChunk,
+    ): array {
+        if (is_resource($body)) {
+            $body = stream_get_contents($body);
+            if ($body === false) {
+                throw new SparkRayTransportError('could not read the request body stream');
+            }
+        }
+
+        $headerLines = [];
+        foreach ($headers as $name => $value) {
+            $headerLines[] = $name . ': ' . $value;
+        }
+        if (is_string($body)) {
+            $headerLines[] = 'Content-Length: ' . strlen($body);
+        }
+
+        $context = stream_context_create([
+            'http' => [
+                'method' => $method,
+                'header' => implode("\r\n", $headerLines),
+                'content' => is_string($body) ? $body : '',
+                'timeout' => $timeoutSeconds,
+                'ignore_errors' => true,
+                'follow_location' => 0,
+                'protocol_version' => 1.1,
+            ],
+            'ssl' => [
+                'verify_peer' => true,
+                'verify_peer_name' => true,
+            ],
+        ]);
+
+        $startedAt = microtime(true);
+        $deadline = $startedAt + $timeoutSeconds;
+        $stream = @fopen($url, 'rb', false, $context);
+        if ($stream === false) {
+            if (microtime(true) - $startedAt >= $timeoutSeconds) {
+                throw new SparkRayTimeoutError(sprintf(
+                    'the request exceeded the local %.1fs timeout (stream wrapper)',
+                    $timeoutSeconds,
+                ));
+            }
+            throw new SparkRayTransportError('network request failed (stream wrapper)');
+        }
+
+        $wrapperData = stream_get_meta_data($stream)['wrapper_data'] ?? [];
+        $responseHeaderLines = is_array($wrapperData) ? $wrapperData : [];
+        [$status, $responseHeaders] = self::parseResponseHeaders($responseHeaderLines);
+
+        $outcome = self::readStreamLoop(
+            $stream,
+            $deadline,
+            static fn (string $chunk) => $onChunk($chunk, $status, $responseHeaders),
+        );
+
+        if ($outcome['readFailed']) {
+            throw new SparkRayTransportError('network request failed while reading stream (stream wrapper)');
+        }
+        if ($outcome['timedOut']) {
+            throw new SparkRayTimeoutError(sprintf(
+                'the request exceeded the local %.1fs timeout (stream wrapper)',
+                $timeoutSeconds,
+            ));
+        }
+
+        return [$status, $responseHeaders];
     }
 }
 
@@ -2024,7 +2423,7 @@ final class SparkRayClient
                 $interval = min($interval * 1.5, $effectiveMax);
                 continue;
             } catch (SparkRayError $error) {
-                $transient = $error instanceof SparkRayTransportError || $error->isRetryable();
+                $transient = $error->isRetryable();
                 if (!$transient) {
                     throw $error;
                 }
@@ -2098,7 +2497,13 @@ final class SparkRayClient
                 // Clamp before jittering so polling at the ceiling still spreads across workers.
                 $rawDelay = $this->jitter(min($interval, $effectiveMax));
             }
-            $delay = min($rawDelay, $remainingAfter);
+            // Avoid a long final blind spot: if sleeping $rawDelay would push remaining budget
+            // below 1 s while > 2 s remain, wake ~1.5 s before the deadline for one final poll.
+            if ($remainingAfter > 2.0 && $rawDelay > $remainingAfter - 1.5) {
+                $delay = max(0.0, $remainingAfter - 1.5);
+            } else {
+                $delay = min($rawDelay, $remainingAfter);
+            }
             if ($delay > 0.0) {
                 $this->sleep($delay);
             }
@@ -2254,65 +2659,52 @@ final class SparkRayClient
         }
 
         // One attempt only. Timeouts and transport failures propagate unchanged.
-        $response = $this->transport->send(
-            'POST',
-            $this->baseUrl . self::JOBS . '/jobs/stream',
-            $headers,
-            $encoded,
-            $timeout,
-        );
-
-        $taskId = $response->header('X-SparkRay-Task-Id');
-        $taskId = $taskId === null || $taskId === '' ? null : $taskId;
-        $requestId = $response->header('X-SparkRay-Request-Id') ?? $response->header('X-Request-Id') ?? '';
-        $contentType = strtolower($response->header('Content-Type') ?? '');
-        $httpOk = $response->status >= 200 && $response->status < 300;
-
-        // Status and content type are checked before anything is parsed as a stream.
-        if (!$httpOk || !str_contains($contentType, 'text/event-stream')) {
-            $decoded = json_decode($response->body, true);
-            $isObject = is_array($decoded) && ($decoded === [] || !array_is_list($decoded));
-            $reportsError = $isObject && (isset($decoded['error']) || ($decoded['code'] ?? 200) !== 200);
-            if (!$httpOk || $reportsError) {
-                throw self::errorFor($response, $isObject ? $decoded : null, false, 'run_models');
-            }
-            throw new SparkRayStreamError(
-                sprintf(
-                    'expected text/event-stream, got %s',
-                    $contentType === '' ? 'no content type' : $contentType,
-                ),
-                taskId: $taskId,
-                status: $response->status,
-                requestId: $requestId,
-            );
-        }
-
         $text = '';
         $chunks = [];
         $done = false;
-        foreach (preg_split('/\r\n|\r|\n/', $response->body) ?: [] as $line) {
+        $streamError = null;
+        $processLine = static function (
+            string $line,
+            int $status,
+            ?string $taskId,
+            string $requestId,
+        ) use (&$text, &$chunks, &$done, &$streamError): bool {
+            if (strlen($line) > self::MAX_RESPONSE_BYTES) {
+                $streamError = new SparkRayStreamError(
+                    sprintf('a stream line exceeded the local %d-byte ceiling', self::MAX_RESPONSE_BYTES),
+                    taskId: $taskId,
+                    partialText: $text,
+                    status: $status,
+                    requestId: $requestId,
+                );
+
+                return false;
+            }
             // Blank separators, comments (":" keep-alives) and event:, id: or retry: fields carry no
             // payload here.
             if (!str_starts_with($line, 'data:')) {
-                continue;
+                return true;
             }
             $data = trim(substr($line, 5));
             if ($data === '') {
-                continue;
+                return true;
             }
             if ($data === '[DONE]') {
                 $done = true;
-                break;
+
+                return false;
             }
             $event = json_decode($data, true);
             if (!is_array($event) || ($event !== [] && array_is_list($event))) {
-                throw new SparkRayStreamError(
+                $streamError = new SparkRayStreamError(
                     'the stream carried an event that is not a JSON object',
                     taskId: $taskId,
                     partialText: $text,
-                    status: $response->status,
+                    status: $status,
                     requestId: $requestId,
                 );
+
+                return false;
             }
             if (array_key_exists('error', $event) && $event['error'] !== null) {
                 $detail = $event['error'];
@@ -2321,15 +2713,17 @@ final class SparkRayClient
                     : (is_string($detail) && $detail !== '' ? $detail : 'the stream reported an error');
                 $type = is_array($detail) && is_string($detail['type'] ?? null) ? $detail['type'] : null;
                 $code = is_array($detail) ? ($detail['code'] ?? null) : null;
-                throw new SparkRayStreamError(
+                $streamError = new SparkRayStreamError(
                     $message,
                     taskId: $taskId,
                     partialText: $text,
-                    status: $response->status,
+                    status: $status,
                     requestId: $requestId,
                     errorType: $type,
                     errorCode: is_string($code) || is_int($code) ? (string) $code : null,
                 );
+
+                return false;
             }
             $chunks[] = $event;
             foreach (is_array($event['choices'] ?? null) ? $event['choices'] : [] as $choice) {
@@ -2337,6 +2731,145 @@ final class SparkRayClient
                 if (is_array($delta) && is_string($delta['content'] ?? null)) {
                     $text .= $delta['content'];
                 }
+            }
+
+            return true;
+        };
+
+        $url = $this->baseUrl . self::JOBS . '/jobs/stream';
+        if ($this->transport instanceof StreamingTransport) {
+            $isEventStream = null;
+            $errorBody = '';
+            $lineBuffer = '';
+            $streamTaskId = null;
+            $streamRequestId = '';
+
+            [$status, $responseHeaders] = $this->transport->sendStream(
+                'POST',
+                $url,
+                $headers,
+                $encoded,
+                $timeout,
+                static function (string $chunk, int $chunkStatus, array $chunkHeaders) use (
+                    &$isEventStream,
+                    &$errorBody,
+                    &$lineBuffer,
+                    &$streamTaskId,
+                    &$streamRequestId,
+                    &$streamError,
+                    &$text,
+                    $processLine,
+                ): bool {
+                    if ($isEventStream === null) {
+                        $ct = strtolower($chunkHeaders['content-type'] ?? '');
+                        $isEventStream = $chunkStatus >= 200 && $chunkStatus < 300 && str_contains($ct, 'text/event-stream');
+                        $tid = $chunkHeaders['x-sparkray-task-id'] ?? null;
+                        $streamTaskId = ($tid === null || $tid === '') ? null : $tid;
+                        $streamRequestId = $chunkHeaders['x-sparkray-request-id'] ?? $chunkHeaders['x-request-id'] ?? '';
+                    }
+                    if (!$isEventStream) {
+                        if (strlen($errorBody) + strlen($chunk) > self::MAX_RESPONSE_BYTES) {
+                            $errorBody .= substr($chunk, 0, max(0, self::MAX_RESPONSE_BYTES - strlen($errorBody)));
+
+                            return false;
+                        }
+                        $errorBody .= $chunk;
+
+                        return true;
+                    }
+
+                    $lineBuffer .= $chunk;
+                    while (($newlinePos = strpos($lineBuffer, "\n")) !== false) {
+                        $line = rtrim(substr($lineBuffer, 0, $newlinePos), "\r");
+                        $lineBuffer = substr($lineBuffer, $newlinePos + 1);
+                        if (!$processLine($line, $chunkStatus, $streamTaskId, $streamRequestId)) {
+                            return false;
+                        }
+                    }
+                    if (strlen($lineBuffer) > self::MAX_RESPONSE_BYTES) {
+                        $streamError = new SparkRayStreamError(
+                            sprintf('a stream line exceeded the local %d-byte ceiling', self::MAX_RESPONSE_BYTES),
+                            taskId: $streamTaskId,
+                            partialText: $text,
+                            status: $chunkStatus,
+                            requestId: $streamRequestId,
+                        );
+
+                        return false;
+                    }
+
+                    return true;
+                },
+            );
+
+            $response = new HttpResponse($status, $responseHeaders, $errorBody);
+            $taskId = $response->header('X-SparkRay-Task-Id');
+            $taskId = $taskId === null || $taskId === '' ? null : $taskId;
+            $requestId = $response->header('X-SparkRay-Request-Id') ?? $response->header('X-Request-Id') ?? '';
+            $contentType = strtolower($response->header('Content-Type') ?? '');
+            $httpOk = $response->status >= 200 && $response->status < 300;
+
+            if ($streamError !== null) {
+                throw $streamError;
+            }
+            if (!$httpOk || !str_contains($contentType, 'text/event-stream')) {
+                $decoded = json_decode($response->body, true);
+                $isObject = is_array($decoded) && ($decoded === [] || !array_is_list($decoded));
+                $reportsError = $isObject && (isset($decoded['error']) || ($decoded['code'] ?? 200) !== 200);
+                if (!$httpOk || $reportsError) {
+                    throw self::errorFor($response, $isObject ? $decoded : null, false, 'run_models');
+                }
+                throw new SparkRayStreamError(
+                    sprintf(
+                        'expected text/event-stream, got %s',
+                        $contentType === '' ? 'no content type' : $contentType,
+                    ),
+                    taskId: $taskId,
+                    status: $response->status,
+                    requestId: $requestId,
+                );
+            }
+            if (!$done && $lineBuffer !== '') {
+                $processLine(rtrim($lineBuffer, "\r"), $status, $taskId, $requestId);
+                if ($streamError !== null) {
+                    throw $streamError;
+                }
+            }
+        } else {
+            $response = $this->transport->send('POST', $url, $headers, $encoded, $timeout);
+
+            $taskId = $response->header('X-SparkRay-Task-Id');
+            $taskId = $taskId === null || $taskId === '' ? null : $taskId;
+            $requestId = $response->header('X-SparkRay-Request-Id') ?? $response->header('X-Request-Id') ?? '';
+            $contentType = strtolower($response->header('Content-Type') ?? '');
+            $httpOk = $response->status >= 200 && $response->status < 300;
+
+            // Status and content type are checked before anything is parsed as a stream.
+            if (!$httpOk || !str_contains($contentType, 'text/event-stream')) {
+                $decoded = json_decode($response->body, true);
+                $isObject = is_array($decoded) && ($decoded === [] || !array_is_list($decoded));
+                $reportsError = $isObject && (isset($decoded['error']) || ($decoded['code'] ?? 200) !== 200);
+                if (!$httpOk || $reportsError) {
+                    throw self::errorFor($response, $isObject ? $decoded : null, false, 'run_models');
+                }
+                throw new SparkRayStreamError(
+                    sprintf(
+                        'expected text/event-stream, got %s',
+                        $contentType === '' ? 'no content type' : $contentType,
+                    ),
+                    taskId: $taskId,
+                    status: $response->status,
+                    requestId: $requestId,
+                );
+            }
+
+            foreach (preg_split('/\r\n|\r|\n/', $response->body) ?: [] as $line) {
+                if (!$processLine($line, $response->status, $taskId, $requestId)) {
+                    break;
+                }
+            }
+            if ($streamError !== null) {
+                throw $streamError;
             }
         }
 
@@ -3263,7 +3796,8 @@ final class SparkRayClient
             } catch (SparkRayTransportError $error) {
                 // No response, so whether the request reached the server is unknown. Only calls
                 // declared retryable are resent - a create only ever under the same key.
-                if (!$retryable || $attempt === $this->maxRetries) {
+                // Non-retryable transport errors (such as an oversized response ceiling) abort at once.
+                if (!$retryable || !$error->isRetryable() || $attempt === $this->maxRetries) {
                     throw $error;
                 }
                 $lastError = $error;
