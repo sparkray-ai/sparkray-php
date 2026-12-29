@@ -718,5 +718,117 @@ check('paid rewrite payload and replay key', $result['costUsd'] === '0.001'
         'prompt' => 'sun', 'task' => 'text-to-image', 'approach' => 'expand', 'look' => 'anime',
     ]);
 
+/* -- Transport edge cases ------------------------------------------------ */
+echo "transport edge cases\n";
+$t = new ScriptedTransport([bare(['taskId' => 't', 'state' => 'running'])]);
+$client = new SparkRayClient(baseUrl: 'https://example.test/proxy/api/v1///', transport: $t);
+$client->getTask('a/b +%?#');
+check('a task identifier stays in one segment behind a proxy prefix',
+    $t->calls[0]['url'] === 'https://example.test/proxy/v1/tasks/a%2Fb%20%2B%25%3F%23');
+
+$slept = [];
+$t = new ScriptedTransport([
+    envError(429, 429, 'slow', headers: ['retry-after' => '2']),
+    new HttpResponse(502, [], '<html>busy</html>'),
+    env(['taskId' => 'next', 'state' => 'queued']),
+]);
+$client = new SparkRayClient(transport: $t, sleeper: $recordSleep, randomizer: static fn (): float => 0.5);
+$task = $client->retryTask('source', expectedCost: '0.050000000');
+$keys = array_map(static fn (array $call): string => $call['headers']['Idempotency-Key'] ?? '', $t->calls);
+check('retryTask carries one generated key across a 429 and an ambiguous gateway response',
+    $task['taskId'] === 'next' && count($keys) === 3 && $keys[0] !== '' && count(array_unique($keys)) === 1);
+check('retryTask replays the exact body with the quoted decimal intact',
+    count(array_unique(array_column($t->calls, 'body'))) === 1
+    && json_decode($t->calls[0]['body'], true) === ['taskId' => 'source', 'expectedCost' => '0.050000000']);
+check('the first delay follows Retry-After and the second follows exponential backoff', $slept === [2.2, 1.0]);
+
+$slept = [];
+$t = new ScriptedTransport([
+    v1Error(429, 'rate_limit_error', 'limit', 'slow down', ['retry-after' => '10']),
+    bare(['taskId' => 'should-not-run']),
+]);
+$client = new SparkRayClient(
+    transport: $t, requestTimeoutSeconds: 11.0, sleeper: $recordSleep, randomizer: static fn (): float => 1.0,
+);
+$rejected = null;
+try {
+    $client->getTask('t');
+} catch (SparkRayRateLimitError $error) {
+    $rejected = $error;
+}
+check('a jittered delay beyond the deadline preserves the rate limit without a second request',
+    $rejected?->retryAfterSeconds === 10.0 && $slept === [] && count($t->calls) === 1);
+
+// The fixture above sets the environment variable to a synthetic value.
+$marker = (string) getenv('SPARKRAY_API_KEY');
+[$e] = failure([v1Error(401, 'auth', 'invalid_key', 'denied Bearer ' . $marker)]);
+check('an HTTP refusal redacts echoed authorization and keeps the request ID',
+    $e instanceof SparkRayAuthenticationError && $e->requestId === 'req_v1'
+    && str_contains($e->getMessage(), 'denied') && !str_contains($e->describe(), $marker));
+[$e] = failure([envError(403, 403, 'denied ' . $marker, ['reason' => $marker],
+    headers: ['x-request-id' => $marker], withRequestId: false)], '/api/v1/jobs/quote');
+check('a job refusal also redacts echoed reason and correlation fields',
+    $e instanceof SparkRayPermissionError && !str_contains($e->describe(), $marker));
+[$e, $calls] = streamFailure([sse([$chunk('first'), 'data: ' . json_encode([
+    'error' => ['message' => 'denied ' . $marker, 'code' => $marker],
+], JSON_THROW_ON_ERROR)])]);
+check('a stream failure keeps the partial output without echoing the key',
+    $e instanceof \SparkRay\SparkRayStreamError && $e->partialText === 'first' && $calls === 1
+    && str_contains($e->getMessage(), 'denied') && !str_contains($e->describe(), $marker));
+[$e, $calls] = streamFailure([sse([$chunk('partial'), 'data: []', 'data: [DONE]'])]);
+check('an empty JSON array cannot complete a partial event stream',
+    $e instanceof \SparkRay\SparkRayStreamError && $e->partialText === 'partial' && $calls === 1);
+[$e] = failure([new HttpResponse(200, [], ' [] ')]);
+check('a bare array cannot be mistaken for a successful task object', $e instanceof SparkRayError);
+
+$failedTask = [
+    'taskId' => 't', 'state' => 'failed', 'errorCode' => 'rejected', 'errorMessage' => 'denied ' . $marker,
+];
+$t = new ScriptedTransport([bare($failedTask)]);
+$client = new SparkRayClient(transport: $t, sleeper: $noSleep);
+$taskFailure = null;
+try {
+    $client->waitForTerminal('t', raiseOnFailure: true);
+} catch (SparkRayTaskFailedError $error) {
+    $taskFailure = $error;
+}
+check('a terminal refusal keeps its task ID without exposing the echoed key',
+    $taskFailure?->taskId === 't' && !str_contains($taskFailure->describe(), $marker) && count($t->calls) === 1);
+check('debugging the client omits the key and transport history', !str_contains(print_r($client, true), $marker));
+[$e] = failure([bare(['code' => 200, 'request_id' => $marker])], '/api/v1/jobs/quote');
+check('a malformed success envelope redacts its request ID', $e !== null && !str_contains($e->describe(), $marker));
+[$e] = streamFailure([new HttpResponse(200, [
+    'content-type' => 'text/event-stream', 'x-request-id' => $marker,
+], $chunk('partial') . "\n")]);
+check('an interrupted stream redacts its request ID in diagnostics',
+    $e instanceof \SparkRay\SparkRayStreamInterruptedError && !str_contains($e->describe(), $marker));
+
+$incremental = new class implements \SparkRay\StreamingTransport {
+    public int $attempts = 0;
+
+    public function send(string $method, string $url, array $headers, $body, float $timeoutSeconds): HttpResponse
+    {
+        throw new LogicException('streaming transport must not fall back to buffered reads');
+    }
+
+    public function sendStream(
+        string $method, string $url, array $headers, $body, float $timeoutSeconds, callable $onChunk,
+    ): array {
+        $this->attempts++;
+        $response = ['content-type' => 'text/event-stream; charset=utf-8', 'x-sparkray-task-id' => 'stream-9'];
+        $wire = ": keep-alive\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"\u{2605}\"}}]}\r\n\r\ndata: [DONE]";
+        foreach (str_split($wire) as $byte) {
+            if (!$onChunk($byte, 200, $response)) {
+                break;
+            }
+        }
+
+        return [200, $response];
+    }
+};
+$result = (new SparkRayClient(transport: $incremental))->collectStream('m');
+check('split UTF-8 and CRLF bytes and a final DONE without newline survive incremental delivery',
+    $result->text === "\u{2605}" && $result->taskId === 'stream-9' && $incremental->attempts === 1);
+
 echo "\npassed {$passed}, failed {$failed}\n";
 exit($failed === 0 ? 0 : 1);

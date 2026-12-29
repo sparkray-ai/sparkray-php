@@ -1,4 +1,5 @@
 vendor/
+/composer.lock
 .DS_Store
 tests/srv/flaky.count
 tests/srv/received-headers.json

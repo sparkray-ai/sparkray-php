@@ -15,6 +15,9 @@
     "ext-json": "*",
     "ext-hash": "*"
   },
+  "require-dev": {
+    "phpstan/phpstan": "2.4.1"
+  },
   "suggest": {
     "ext-curl": "Preferred transport. Without it the client falls back to the https:// stream wrapper, which does not honour http_proxy."
   },
@@ -26,7 +29,8 @@
   },
   "scripts": {
     "test": "php tests/run.php",
-    "lint": "find src tests examples -name '*.php' -print0 | xargs -0 -n1 php -l"
+    "analyse": "phpstan analyse --no-progress --memory-limit=512M",
+    "lint": "find src tests examples scripts -name '*.php' -print0 | xargs -0 -n1 php -l"
   },
   "config": {
     "sort-packages": true

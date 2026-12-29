@@ -1410,7 +1410,7 @@ final class StreamTransport implements StreamingTransport
                     break;
                 }
                 if (!$nonBlocking) {
-                    if ((stream_get_meta_data($stream)['timed_out'] ?? false) === true || microtime(true) >= $deadline) {
+                    if (stream_get_meta_data($stream)['timed_out'] || microtime(true) >= $deadline) {
                         $timedOut = true;
                         break;
                     }
@@ -1921,6 +1921,21 @@ final class SparkRayClient
         }
 
         return $origin;
+    }
+
+    /** Limit debug output to configuration that cannot include authorization headers. */
+    public function __debugInfo(): array
+    {
+        return [
+            'requestTimeoutSeconds' => $this->requestTimeoutSeconds,
+            'uploadTimeoutSeconds' => $this->uploadTimeoutSeconds,
+            'maxRetries' => $this->maxRetries,
+        ];
+    }
+
+    private function redact(string $value): string
+    {
+        return str_replace($this->apiKey, '[redacted]', $value);
     }
 
     /* -- Catalogue --------------------------------------------------------- */
@@ -2480,10 +2495,15 @@ final class SparkRayClient
             if ($state === null) {
                 // An unknown state is not treated as terminal: calling it finished would
                 // silently discard a task that is still running.
-                throw new SparkRayError(sprintf('unknown task state "%s"', $raw), status: 200);
+                throw new SparkRayError(sprintf('unknown task state "%s"', $this->redact($raw)), status: 200);
             }
             if ($state->isTerminal() && !self::hasPendingAssets($task)) {
                 if ($raiseOnFailure && $state !== TaskState::Succeeded) {
+                    foreach (['taskId', 'errorMessage', 'errorCode'] as $field) {
+                        if (is_string($task[$field] ?? null)) {
+                            $task[$field] = $this->redact($task[$field]);
+                        }
+                    }
                     throw new SparkRayTaskFailedError($task);
                 }
 
@@ -2663,7 +2683,7 @@ final class SparkRayClient
         $chunks = [];
         $done = false;
         $streamError = null;
-        $processLine = static function (
+        $processLine = function (
             string $line,
             int $status,
             ?string $taskId,
@@ -2675,7 +2695,7 @@ final class SparkRayClient
                     taskId: $taskId,
                     partialText: $text,
                     status: $status,
-                    requestId: $requestId,
+                    requestId: $this->redact($requestId),
                 );
 
                 return false;
@@ -2695,13 +2715,14 @@ final class SparkRayClient
                 return false;
             }
             $event = json_decode($data, true);
-            if (!is_array($event) || ($event !== [] && array_is_list($event))) {
+            // Associative decoding maps both [] and {} to the same empty PHP array.
+            if (!is_array($event) || !str_starts_with($data, '{')) {
                 $streamError = new SparkRayStreamError(
                     'the stream carried an event that is not a JSON object',
                     taskId: $taskId,
                     partialText: $text,
                     status: $status,
-                    requestId: $requestId,
+                    requestId: $this->redact($requestId),
                 );
 
                 return false;
@@ -2714,13 +2735,13 @@ final class SparkRayClient
                 $type = is_array($detail) && is_string($detail['type'] ?? null) ? $detail['type'] : null;
                 $code = is_array($detail) ? ($detail['code'] ?? null) : null;
                 $streamError = new SparkRayStreamError(
-                    $message,
+                    $this->redact($message),
                     taskId: $taskId,
                     partialText: $text,
                     status: $status,
-                    requestId: $requestId,
-                    errorType: $type,
-                    errorCode: is_string($code) || is_int($code) ? (string) $code : null,
+                    requestId: $this->redact($requestId),
+                    errorType: $type === null ? null : $this->redact($type),
+                    errorCode: is_string($code) || is_int($code) ? $this->redact((string) $code) : null,
                 );
 
                 return false;
@@ -2750,7 +2771,7 @@ final class SparkRayClient
                 $headers,
                 $encoded,
                 $timeout,
-                static function (string $chunk, int $chunkStatus, array $chunkHeaders) use (
+                function (string $chunk, int $chunkStatus, array $chunkHeaders) use (
                     &$isEventStream,
                     &$errorBody,
                     &$lineBuffer,
@@ -2792,7 +2813,7 @@ final class SparkRayClient
                             taskId: $streamTaskId,
                             partialText: $text,
                             status: $chunkStatus,
-                            requestId: $streamRequestId,
+                            requestId: $this->redact($streamRequestId),
                         );
 
                         return false;
@@ -2814,19 +2835,19 @@ final class SparkRayClient
             }
             if (!$httpOk || !str_contains($contentType, 'text/event-stream')) {
                 $decoded = json_decode($response->body, true);
-                $isObject = is_array($decoded) && ($decoded === [] || !array_is_list($decoded));
+                $isObject = is_array($decoded) && str_starts_with(ltrim($response->body), '{');
                 $reportsError = $isObject && (isset($decoded['error']) || ($decoded['code'] ?? 200) !== 200);
                 if (!$httpOk || $reportsError) {
-                    throw self::errorFor($response, $isObject ? $decoded : null, false, 'run_models');
+                    throw $this->errorFor($response, $isObject ? $decoded : null, false, 'run_models');
                 }
                 throw new SparkRayStreamError(
                     sprintf(
                         'expected text/event-stream, got %s',
-                        $contentType === '' ? 'no content type' : $contentType,
+                        $contentType === '' ? 'no content type' : $this->redact($contentType),
                     ),
                     taskId: $taskId,
                     status: $response->status,
-                    requestId: $requestId,
+                    requestId: $this->redact($requestId),
                 );
             }
             if (!$done && $lineBuffer !== '') {
@@ -2847,19 +2868,19 @@ final class SparkRayClient
             // Status and content type are checked before anything is parsed as a stream.
             if (!$httpOk || !str_contains($contentType, 'text/event-stream')) {
                 $decoded = json_decode($response->body, true);
-                $isObject = is_array($decoded) && ($decoded === [] || !array_is_list($decoded));
+                $isObject = is_array($decoded) && str_starts_with(ltrim($response->body), '{');
                 $reportsError = $isObject && (isset($decoded['error']) || ($decoded['code'] ?? 200) !== 200);
                 if (!$httpOk || $reportsError) {
-                    throw self::errorFor($response, $isObject ? $decoded : null, false, 'run_models');
+                    throw $this->errorFor($response, $isObject ? $decoded : null, false, 'run_models');
                 }
                 throw new SparkRayStreamError(
                     sprintf(
                         'expected text/event-stream, got %s',
-                        $contentType === '' ? 'no content type' : $contentType,
+                        $contentType === '' ? 'no content type' : $this->redact($contentType),
                     ),
                     taskId: $taskId,
                     status: $response->status,
-                    requestId: $requestId,
+                    requestId: $this->redact($requestId),
                 );
             }
 
@@ -2880,7 +2901,7 @@ final class SparkRayClient
                 taskId: $taskId,
                 partialText: $text,
                 status: $response->status,
-                requestId: $requestId,
+                requestId: $this->redact($requestId),
             );
         }
 
@@ -3806,17 +3827,17 @@ final class SparkRayClient
             }
 
             $decoded = json_decode($response->body, true);
-            $isObject = is_array($decoded) && ($decoded === [] || !array_is_list($decoded));
+            $isObject = is_array($decoded) && str_starts_with(ltrim($response->body), '{');
             $httpOk = $response->status >= 200 && $response->status < 300;
             if ($httpOk && $isObject && !isset($decoded['error'])) {
                 if ($bare) {
                     return [$decoded, $response];
                 }
                 if (($decoded['code'] ?? null) === 200) {
-                    return [self::envelopeData($response, $decoded), $response];
+                    return [$this->envelopeData($response, $decoded), $response];
                 }
             }
-            $error = self::errorFor($response, $isObject ? $decoded : null, $pricing, $capability);
+            $error = $this->errorFor($response, $isObject ? $decoded : null, $pricing, $capability);
 
             $canRetry = $retryable && $attempt < $this->maxRetries && $error->isRetryable();
             if (!$canRetry) {
@@ -3827,20 +3848,13 @@ final class SparkRayClient
             // The same goes for a wait longer than this call has left: sleeping out the budget
             // would end in a local timeout in place of what the server actually said.
             $left = $deadline - $this->now();
-            if ($error->retryAfterSeconds !== null && (
-                $error->retryAfterSeconds > $this->maxRetryAfterSeconds
-                || $error->retryAfterSeconds > $left
-            )) {
+            $delay = $this->retryDelay($attempt, $error->retryAfterSeconds);
+            // Check the actual jittered delay before sleeping away the caller's budget.
+            if ($error->retryAfterSeconds !== null && ($delay > $this->maxRetryAfterSeconds || $delay >= $left)) {
                 throw $error;
             }
             $lastError = $error;
-            $delay = $this->retryDelay($attempt, $error->retryAfterSeconds);
-            if ($error->retryAfterSeconds !== null) {
-                $delay = min($delay, max($error->retryAfterSeconds, $left));
-            } else {
-                $delay = min($delay, max(0.0, $left));
-            }
-            $this->sleep($delay);
+            $this->sleep(min($delay, max(0.0, $left)));
         }
 
         throw $lastError ?? new SparkRayError('the request failed after all retries');
@@ -3856,7 +3870,7 @@ final class SparkRayClient
      *
      * @param array<string,mixed>|null $decoded The body when it is a JSON object.
      */
-    private static function errorFor(
+    private function errorFor(
         HttpResponse $response,
         ?array $decoded,
         bool $pricing = false,
@@ -3909,14 +3923,14 @@ final class SparkRayClient
         }
 
         return new $class(
-            $message,
+            $this->redact($message),
             status: $status,
             businessCode: is_int($code) ? $code : null,
-            requestId: $requestId,
+            requestId: $this->redact($requestId),
             retryAfterSeconds: self::parseRetryAfter($response->header('Retry-After')),
-            reason: $reason,
-            errorType: $type,
-            errorCode: is_string($code) ? $code : null,
+            reason: $reason === null ? null : $this->redact($reason),
+            errorType: $type === null ? null : $this->redact($type),
+            errorCode: is_string($code) ? $this->redact($code) : null,
         );
     }
 
@@ -3984,14 +3998,14 @@ final class SparkRayClient
      *
      * @param array<string,mixed> $decoded
      */
-    private static function envelopeData(HttpResponse $response, array $decoded): mixed
+    private function envelopeData(HttpResponse $response, array $decoded): mixed
     {
         if (!array_key_exists('data', $decoded)) {
             throw new SparkRayError(
                 'a successful envelope omitted data',
                 status: $response->status,
                 businessCode: 200,
-                requestId: is_string($decoded['request_id'] ?? null) ? $decoded['request_id'] : '',
+                requestId: is_string($decoded['request_id'] ?? null) ? $this->redact($decoded['request_id']) : '',
             );
         }
 
@@ -4059,7 +4073,7 @@ final class SparkRayClient
     /**
      * Exponential backoff with jitter (base 0.5 s, cap 8 s by default), or the
      * server's `Retry-After` with positive jitter (+0..20%) when it sent one.
-     * The caller has already refused a `Retry-After` above `maxRetryAfterSeconds`.
+     * The caller checks the resulting delay against the request budget.
      */
     private function retryDelay(int $attempt, ?float $retryAfterSeconds): float
     {

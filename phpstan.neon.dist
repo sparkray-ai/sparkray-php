@@ -1,0 +1,7 @@
+parameters:
+    level: 5
+    phpVersion: 80100
+    paths:
+        - src
+    # Library callers can supply array elements that violate the documented types.
+    treatPhpDocTypesAsCertain: false

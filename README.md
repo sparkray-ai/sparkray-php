@@ -21,11 +21,10 @@ dependencies.
 
 ## Install
 
-The package is not on a public registry yet. Install it from the GitHub repository:
+Install from Packagist with Composer.
 
 ```bash
-composer config repositories.sparkray-php vcs https://github.com/sparkray-ai/sparkray-php
-composer require sparkray/sparkray-php:dev-main
+composer require sparkray/sparkray-php
 ```
 
 Or skip Composer entirely — the client is one file:
@@ -37,8 +36,6 @@ git clone https://github.com/sparkray-ai/sparkray-php
 ```php
 require_once __DIR__ . '/sparkray-php/src/SparkRayClient.php';
 ```
-
-After the first registry release, `composer require sparkray/sparkray-php` will work as well.
 
 Requires PHP 8.1+, `ext-json` and `ext-hash`. `ext-curl` is used when present; otherwise the client
 falls back to the `https://` stream wrapper.
