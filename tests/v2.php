@@ -966,6 +966,62 @@ $t = new ScriptedTransport([bare($taken, 202)]);
 (new SparkRayClient(transport: $t, requestTimeoutSeconds: SparkRayClient::REQUEST_TIMEOUT_SECONDS))->createTask('m');
 check('a configured request timeout applies to creates, even when it equals the default', $near($t->calls[0]['timeout'], 30.0));
 
+/* -- Prompt rewrites ------------------------------------------------------- */
+echo "prompt rewrites\n";
+// As the server does it: a key with a finished rewrite returns that one, and only a finished rewrite is charged.
+$server = new class implements Transport {
+    /** @var array<string,true> */
+    public array $charged = [];
+
+    public function send(string $method, string $url, array $headers, $body, float $timeoutSeconds): HttpResponse
+    {
+        if (!isset($this->charged[$headers['Idempotency-Key']])) {
+            $this->charged[$headers['Idempotency-Key']] = true;
+            throw new \SparkRay\SparkRayTimeoutError('the answer came too late');
+        }
+
+        return env(['prompt' => 'Autumn rain', 'costUsd' => '0.000100', 'settled' => true, 'taskId' => 'sr_1', 'replayed' => true]);
+    }
+};
+$client = new SparkRayClient(transport: $server, sleeper: $noSleep);
+$e = raised(static fn () => $client->enhancePrompt('rain'));
+check('a rewrite that timed out keeps its class and may have been charged', $e instanceof \SparkRay\SparkRayTimeoutError && $e->outcomeUnknown());
+$again = $client->enhancePrompt('rain', idempotencyKey: $e?->idempotencyKey());
+check('the same request under its key returns it, charged once', $again['replayed'] === true && count($server->charged) === 1);
+
+// No task header belongs to a rewrite; one that turns up must not be taken for a task to read.
+$stray = ['x-sparkray-task-id' => 'sr_x'];
+foreach ([
+    'balance' => [envError(402, 40201, 'refused'), SparkRayInsufficientBalanceError::class, false],
+    'refused content' => [envError(400, 400, 'refused', ['reason' => 'CONTENT_REJECTED']), SparkRayInvalidRequestError::class, false],
+    'rate limit' => [envError(429, 429, 'refused'), SparkRayRateLimitError::class, false],
+    'failed and refunded' => [envError(503, 50302, 'refused', ['reason' => 'ENHANCEMENT_FAILED']), SparkRayServerError::class, false],
+    'never started' => [envError(503, 503, 'refused', ['reason' => 'ENHANCEMENT_UNAVAILABLE']), SparkRayServerError::class, false],
+    'not settled' => [envError(503, 503, 'refused'), SparkRayServerError::class, true],
+    'key in use' => [envError(409, 409, 'refused', ['reason' => 'CONFLICT']), SparkRayConflictError::class, true],
+    '408' => [envError(408, 408, 'refused'), SparkRayError::class, true],
+    'a reset' => [$reset, \SparkRay\SparkRayTransportError::class, true],
+    'a gateway page' => [$html(502, $stray), SparkRayServerError::class, true],
+    'a 2xx page' => [$html(200, $stray), SparkRayError::class, true],
+    'a 2xx whose data is not an object' => [env('done'), SparkRayError::class, true],
+] as $label => [$answer, $class, $unknown]) {
+    $t = new ScriptedTransport([$answer]);
+    $e = raised(static fn () => (new SparkRayClient(transport: $t, sleeper: $noSleep))->enhancePrompt('rain'));
+    check("rewrite, $label: sent once, same class, and the key is reported", $e !== null && get_class($e) === $class
+        && count($t->calls) === 1 && $sentKey($t, 0) !== '' && $e->idempotencyKey() === $sentKey($t, 0), $e === null ? 'nothing thrown' : get_class($e));
+    check("rewrite, $label: " . ($unknown ? 'it may have been charged' : 'it was not charged'),
+        $e?->outcomeUnknown() === $unknown && $e->taskId() === null);
+    $message = (string) $e?->getMessage();
+    check("rewrite, $label: the message fits", !str_contains($message, 'the task')
+        && str_contains($message, 'the rewrite may have been charged') === $unknown
+        && str_contains($message, 'idempotency key ' . $e?->idempotencyKey()) === $unknown
+        && str_starts_with((string) $e?->guidance(), 'The rewrite may have been charged') === $unknown, $message);
+}
+$t = new ScriptedTransport([env(['prompt' => 'p']), env(['prompt' => 'p'])]);
+(new SparkRayClient(transport: $t))->enhancePrompt('rain');
+(new SparkRayClient(transport: $t, requestTimeoutSeconds: 30.0))->enhancePrompt('rain');
+check('a rewrite gets 50 seconds, or the configured request timeout', $near($t->calls[0]['timeout'], 50.0) && $near($t->calls[1]['timeout'], 30.0));
+
 /* -- 402 and 403 ---------------------------------------------------------- */
 echo "402 and 403\n";
 foreach ([

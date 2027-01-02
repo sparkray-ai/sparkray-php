@@ -8,14 +8,17 @@
   `run()` raises after the task was accepted names the task, and every error of a create (`createTask()`,
   `retryTask()`, `run()`) reports the key it used, generated or not. `outcomeUnknown()` says the task may
   exist; resending the identical request under that key returns it instead of paying twice.
+  `enhancePrompt()` errors carry the key and `outcomeUnknown()` too, so a rewrite that may have been charged
+  can be fetched under its key instead of paid again.
 - `SparkRayModelUnavailableError` (40303) and `SparkRayEmailNotVerifiedError` (40310), both
   `SparkRayPermissionError`s.
-- `SparkRayClient::CREATE_TIMEOUT_SECONDS`.
+- `SparkRayClient::CREATE_TIMEOUT_SECONDS` and `ENHANCE_TIMEOUT_SECONDS`.
 
 ### Changed
 
 - Creates get 40 seconds by default instead of 30, because the server can take almost 30 to accept a
   task. `requestTimeoutSeconds` is now nullable and still applies to every call when given, creates included.
+- `enhancePrompt()` gets 50 seconds by default instead of 30, because the server can work on a rewrite for 40.
 - The message and `guidance()` of these errors say how to recover when a task exists or may exist.
 - A create whose success response carries no task ID throws with the key, also from `createTask()` and
   `run(wait: false)`; the ID is read from `X-SparkRay-Task-Id` first.

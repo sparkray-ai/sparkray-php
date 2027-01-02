@@ -254,7 +254,7 @@ idempotency key, reused on every attempt) are retried on network errors, 429 and
 nor is a stream.
 
 All attempts share one **time budget**: 30 seconds per call, 40 for a create
-(`CREATE_TIMEOUT_SECONDS`), or `requestTimeoutSeconds` for both when you set it. An attempt that uses
+(`CREATE_TIMEOUT_SECONDS`), 50 for a prompt rewrite, or `requestTimeoutSeconds` for all when you set it. An attempt that uses
 the whole budget is not repeated; the call ends in a `SparkRayTimeoutError`, and for a create
 `outcomeUnknown()` is then true.
 
@@ -345,7 +345,10 @@ Check storage with `getAssetsUsage()`, page through Cast with
 `listAssetEntities(kind: 'character', cursor: $cursor)` and fetch references with `getAssetEntity($id)`.
 For a paid rewrite use `enhancePrompt($prompt, taskType: 'text-to-image', approach: 'expand', look: 'anime')`.
 Before rewriting, check `GET /console/v1/catalog/prompt-enhance` and approve the current
-`maxCostUsd` reservation. Generation is a separate paid request.
+`maxCostUsd` reservation. Generation is a separate paid request. When a rewrite fails with
+`outcomeUnknown()`, it may have been charged: send the identical request with
+`idempotencyKey: $error->idempotencyKey()`, and a finished rewrite comes back at no extra cost. A 409
+means it is still running or failed; a failed rewrite is not charged, and needs a new key.
 
 Saved files get a stable `sparkray://a/<id>` URI that works in any media field of model inputs sent
 with keys of the same workspace, until the asset is deleted. Reading needs the key's `read_assets`

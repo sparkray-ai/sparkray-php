@@ -424,7 +424,8 @@ class SparkRayError extends \RuntimeException
      * client generated, or null when the failure does not concern a create.
      *
      * Set by `createTask()`, `retryTask()` and `run()`. Sending the identical
-     * request under this key again never creates a second task.
+     * request under this key again never creates a second task. A failed
+     * {@see SparkRayClient::enhancePrompt()} carries its key too.
      */
     public function idempotencyKey(): ?string
     {
@@ -474,6 +475,27 @@ class SparkRayError extends \RuntimeException
                 'the task may have been created: send the identical request%s again with idempotency key %s to get '
                 . 'the original task back without paying twice',
                 $expectedCost === null ? '' : ' (expectedCost ' . $expectedCost . ')',
+                $idempotencyKey,
+            ));
+        }
+
+        return $this;
+    }
+
+    /**
+     * Marks a failure of a prompt rewrite that was sent.
+     *
+     * @internal
+     */
+    public function duringRewrite(string $idempotencyKey, bool $outcomeUnknown): static
+    {
+        $this->submissionKey = $idempotencyKey;
+        $this->unclearOutcome = $outcomeUnknown;
+        if ($outcomeUnknown) {
+            $this->advise(sprintf(
+                'the rewrite may have been charged: send the identical request again with idempotency key %s to get '
+                . 'its result without paying again; a 409 means it is still running or failed without a charge, so '
+                . 'if that lasts longer than a minute use a new key',
                 $idempotencyKey,
             ));
         }
@@ -1856,27 +1878,44 @@ final class StreamTransport implements StreamingTransport
 /* -- Client ---------------------------------------------------------------- */
 
 /**
- * What the attempts of one create leave behind for its error to report.
+ * What the attempts of one paid call leave behind for its error to report.
  *
  * @internal
  */
 final class CreateOutcome
 {
+    /**
+     * Reasons of a 503 from a prompt rewrite that settle the matter: it failed
+     * and was not charged, or was never started.
+     */
+    private const REWRITE_NOT_CHARGED = ['ENHANCEMENT_FAILED', 'ENHANCEMENT_UNAVAILABLE'];
+
     /** Some attempt may have created the task without telling us. */
     public bool $unknown = false;
 
     /** Read from a success whose body could not be used. */
     public ?string $taskId = null;
 
+    /** @param bool $rewrite The call is a prompt rewrite, which has no task header and its own rules. */
+    public function __construct(private readonly bool $rewrite = false)
+    {
+    }
+
     public function unanswered(): void
     {
         $this->unknown = true;
     }
 
-    /** An answer that did not yield an accepted task, by the HTTP status it amounts to. */
-    public function answered(HttpResponse $response, int $status): void
+    /** An answer that did not yield a usable result, by the HTTP status it amounts to. */
+    public function answered(HttpResponse $response, int $status, ?string $reason = null): void
     {
-        if ($status >= 200 && $status < 300) {
+        if ($this->rewrite) {
+            // 409: an earlier request under this key has no result yet. It may still get one, and be charged.
+            if (!in_array($reason, self::REWRITE_NOT_CHARGED, true)
+                && ($status < 300 || $status === 408 || $status === 409 || $status >= 500)) {
+                $this->unknown = true;
+            }
+        } elseif ($status >= 200 && $status < 300) {
             $this->unknown = true;
             // Only on a success: the server names the task before it knows whether it will be
             // accepted, so a refusal can carry the ID of a task that was never charged.
@@ -1910,6 +1949,14 @@ final class SparkRayClient
      * its answer.
      */
     public const CREATE_TIMEOUT_SECONDS = 40.0;
+
+    /**
+     * The ceiling for `enhancePrompt()` when the constructor got no
+     * `requestTimeoutSeconds`. The server rewrites while the call waits and can
+     * try for 40 seconds before it gives up; hanging up early loses a result it
+     * may charge.
+     */
+    public const ENHANCE_TIMEOUT_SECONDS = 50.0;
 
     /**
      * The direct-to-storage PUT gets its own, much longer ceiling.
@@ -2001,6 +2048,7 @@ final class SparkRayClient
     private readonly Transport $transport;
     private readonly float $requestTimeoutSeconds;
     private readonly float $createTimeoutSeconds;
+    private readonly float $enhanceTimeoutSeconds;
 
     /**
      * The asset library the key reaches: the personal library for a personal
@@ -2031,7 +2079,8 @@ final class SparkRayClient
      * times out having used all of it is not repeated.
      *
      * @param float|null $requestTimeoutSeconds Time budget of one API call, retries included. Without it,
-     *                                      creates get {@see self::CREATE_TIMEOUT_SECONDS} and every other
+     *                                      creates get {@see self::CREATE_TIMEOUT_SECONDS}, prompt
+     *                                      rewrites {@see self::ENHANCE_TIMEOUT_SECONDS} and every other
      *                                      call {@see self::REQUEST_TIMEOUT_SECONDS}.
      * @param int   $maxRetries             Automatic retries per call, on top of the first attempt.
      * @param float $retryBaseDelaySeconds  First backoff step; doubles per attempt with jitter.
@@ -2070,6 +2119,7 @@ final class SparkRayClient
         $this->apiKey = $key;
         $this->requestTimeoutSeconds = $requestTimeoutSeconds ?? self::REQUEST_TIMEOUT_SECONDS;
         $this->createTimeoutSeconds = $requestTimeoutSeconds ?? self::CREATE_TIMEOUT_SECONDS;
+        $this->enhanceTimeoutSeconds = $requestTimeoutSeconds ?? self::ENHANCE_TIMEOUT_SECONDS;
         $this->baseUrl = self::normalizeBaseUrl($baseUrl);
         $this->transport = $transport ?? (extension_loaded('curl') ? new CurlTransport() : new StreamTransport());
         // Every asset library call is safe to repeat: reads, a rename and a delete are idempotent
@@ -2243,7 +2293,19 @@ final class SparkRayClient
         ));
     }
 
-    /** Billable rewrite. Reuse a key only for an unchanged request.
+    /**
+     * Rewrite a prompt and wait for the result. **Paid**, and sent once.
+     *
+     * A key that already produced a rewrite returns that one, with `replayed`
+     * set and at no extra cost, whatever the new prompt says: use a key for one
+     * request only. A rewrite that fails is not charged, and its key stays used
+     * (409), so try again with a new one.
+     *
+     * Every {@see SparkRayError} raised here answers `idempotencyKey()`,
+     * generated or not. When `outcomeUnknown()` is true the rewrite may have
+     * been charged; the identical request under that key then returns it. A 409
+     * means it is still running or failed without a charge.
+     *
      * @return array{prompt:string,costUsd:string,taskId:string,settled:bool,replayed:bool}
      */
     public function enhancePrompt(
@@ -2265,10 +2327,18 @@ final class SparkRayClient
             'model' => $model, 'locale' => $locale, 'language' => $language, 'direction' => $direction,
         ], static fn (?string $value): bool => $value !== null);
 
-        return $this->requireArray($this->request(
-            'POST', self::JOBS . '/prompts/enhance', $body,
-            ['Idempotency-Key' => $this->idempotencyHeader($idempotencyKey)], capability: 'run_models',
-        ));
+        $key = $this->idempotencyHeader($idempotencyKey);
+        $outcome = new CreateOutcome(rewrite: true);
+        try {
+            [$data] = $this->sendApiRequest(
+                'POST', self::JOBS . '/prompts/enhance', $body, ['Idempotency-Key' => $key],
+                timeoutSeconds: $this->enhanceTimeoutSeconds, capability: 'run_models', outcome: $outcome,
+            );
+
+            return $this->requireArray($data);
+        } catch (SparkRayError $error) {
+            throw $error->duringRewrite($key, $outcome->unknown);
+        }
     }
 
     /** Import a direct public URL. A token is accepted only for huggingface.co.
@@ -3979,7 +4049,7 @@ final class SparkRayClient
     /**
      * @param array<string,mixed>|null $body
      * @param array<string,string>     $headers
-     * @param CreateOutcome|null       $outcome Told what each attempt of a create says about the task.
+     * @param CreateOutcome|null       $outcome Told what each attempt of a paid call says about the task.
      *
      * @return array{0: mixed, 1: HttpResponse}
      */
@@ -4093,7 +4163,7 @@ final class SparkRayClient
                 }
             }
             $error = $this->errorFor($response, $isObject ? $decoded : null, $pricing, $capability);
-            $outcome?->answered($response, $error->status);
+            $outcome?->answered($response, $error->status, $error->reason);
 
             $canRetry = $retryable && $attempt < $this->maxRetries && $error->isRetryable();
             if (!$canRetry) {
