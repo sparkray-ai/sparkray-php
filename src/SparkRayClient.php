@@ -498,6 +498,9 @@ class SparkRayError extends \RuntimeException
                 . 'if that lasts longer than a minute use a new key',
                 $idempotencyKey,
             ));
+        } elseif ($this->reason === 'ENHANCEMENT_FAILED') {
+            $this->advise('the rewrite failed without a charge, and its idempotency key only gives a 409 from now on: '
+                . 'back off, then send the request again with a new key');
         }
 
         return $this;

@@ -1016,6 +1016,11 @@ foreach ([
         && str_contains($message, 'the rewrite may have been charged') === $unknown
         && str_contains($message, 'idempotency key ' . $e?->idempotencyKey()) === $unknown
         && str_starts_with((string) $e?->guidance(), 'The rewrite may have been charged') === $unknown, $message);
+    // The server keeps the key of a failed rewrite, so the same key would only give a 409.
+    $newKey = 'send the request again with a new key';
+    check("rewrite, $label: " . ($label === 'failed and refunded' ? 'a new key is advised' : 'no new key is advised for it'),
+        str_contains((string) $e?->guidance(), $newKey) === ($label === 'failed and refunded')
+        && str_contains($message, $newKey) === ($label === 'failed and refunded'), (string) $e?->guidance());
 }
 $t = new ScriptedTransport([env(['prompt' => 'p']), env(['prompt' => 'p'])]);
 (new SparkRayClient(transport: $t))->enhancePrompt('rain');
