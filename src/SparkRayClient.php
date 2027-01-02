@@ -2532,7 +2532,7 @@ final class SparkRayClient
                 outcome: $outcome,
             );
             $created = self::normalizeTask($data);
-            if (!is_string($created['taskId'] ?? null) || $created['taskId'] === '') {
+            if (!is_string($created['taskId'] ?? null) || trim($created['taskId']) === '') {
                 if ($outcome->taskId === null) {
                     throw new SparkRayError('the create response carried no taskId', status: 202);
                 }

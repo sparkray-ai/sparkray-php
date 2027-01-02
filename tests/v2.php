@@ -891,6 +891,7 @@ foreach ([
     'a timeout to the limit' => [array_fill(0, 3, new \SparkRay\SparkRayTimeoutError('slow')), \SparkRay\SparkRayTimeoutError::class, true, null],
     'a 2xx page' => [[$html(200)], SparkRayError::class, true, null],
     'a 2xx without an ID' => [[bare([], 202)], SparkRayError::class, true, null],
+    'a 2xx with a blank ID' => [[bare(['taskId' => " \n"], 202)], SparkRayError::class, true, null],
     'a 2xx page naming the task' => [[$html(202, ['x-sparkray-task-id' => 'sr_9'])], SparkRayError::class, true, 'sr_9'],
 ] as $label => [$answers, $class, $unknown, $taskId]) {
     $t = new ScriptedTransport($answers);
@@ -937,6 +938,9 @@ check('a run that timed out is recovered as the original task, not a second one'
 $t = new ScriptedTransport([bare(['state' => 'queued'], 202, ['x-sparkray-task-id' => 'sr_9'])]);
 check('the task ID is read from the header when an accepted body lacks it',
     (new SparkRayClient(transport: $t, sleeper: $noSleep))->createTask('m') === ['state' => 'queued', 'taskId' => 'sr_9']);
+$t = new ScriptedTransport([bare(['taskId' => ' ', 'state' => 'queued'], 202, ['x-sparkray-task-id' => 'sr_9'])]);
+check('... or carries only blanks',
+    (new SparkRayClient(transport: $t, sleeper: $noSleep))->createTask('m')['taskId'] === 'sr_9');
 
 $t = new ScriptedTransport(array_fill(0, 3, envError(503, 503, 'temporarily unavailable')));
 $e = raised(static fn () => (new SparkRayClient(transport: $t, sleeper: $noSleep))->retryTask('sr_0'));
