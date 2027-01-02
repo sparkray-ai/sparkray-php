@@ -916,7 +916,7 @@ check('40901 no longer mentions a quote ID', stripos($advice(40901), 'quoteId') 
 check('42901 says to wait for a running task', stripos($advice(42901), 'running task') !== false, $advice(42901));
 check('a 403 never suggests topping up',
     stripos((new SparkRayError('m', status: 403))->guidance(), 'does not help') !== false);
-foreach ([40003, 40303, 40310, 50301, 50302] as $goneCode) {
+foreach ([40003, 50301, 50302] as $goneCode) {
     check("$goneCode is not a code of the contract any more and gets no special advice",
         $advice($goneCode) === $advice(40399), $advice($goneCode));
 }

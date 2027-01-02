@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `SparkRayError::taskId()`, `idempotencyKey()`, `outcomeUnknown()` and `expectedCost()`. Every error
+  `run()` raises after the task was accepted names the task, and every error of a create (`createTask()`,
+  `retryTask()`, `run()`) reports the key it used, generated or not. `outcomeUnknown()` says the task may
+  exist; resending the identical request under that key returns it instead of paying twice.
+- `SparkRayModelUnavailableError` (40303) and `SparkRayEmailNotVerifiedError` (40310), both
+  `SparkRayPermissionError`s.
+- `SparkRayClient::CREATE_TIMEOUT_SECONDS`.
+
+### Changed
+
+- Creates get 40 seconds by default instead of 30, because the server can take almost 30 to accept a
+  task. `requestTimeoutSeconds` is now nullable and still applies to every call when given, creates included.
+- The message and `guidance()` of these errors say how to recover when a task exists or may exist.
+- A create whose success response carries no task ID throws with the key, also from `createTask()` and
+  `run(wait: false)`; the ID is read from `X-SparkRay-Task-Id` first.
+- `run()` refuses a malformed idempotency key before the quote.
+
+### Fixed
+
+- `run()` no longer drops the ID of a paid task when a poll is refused or the record is unreadable.
+- A 402 with `insufficient_balance` is a `SparkRayInsufficientBalanceError` whatever its message says.
+- An unverified email address and a model that is not available on the account are no longer reported as
+  a missing key permission.
+- The documentation no longer claims that a create is retried after a timeout that used its whole budget.
+
 ## 0.2.1 — 2026-12-26
 
 ### Added

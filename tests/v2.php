@@ -830,5 +830,163 @@ $result = (new SparkRayClient(transport: $incremental))->collectStream('m');
 check('split UTF-8 and CRLF bytes and a final DONE without newline survive incremental delivery',
     $result->text === "\u{2605}" && $result->taskId === 'stream-9' && $incremental->attempts === 1);
 
+/* -- Recovering a paid call without paying again ------------------------- */
+echo "recovering a paid call\n";
+
+/** The SparkRayError a call raises, or null. */
+function raised(callable $call): ?SparkRayError
+{
+    try {
+        $call();
+    } catch (SparkRayError $error) {
+        return $error;
+    }
+
+    return null;
+}
+$sentKey = static fn (ScriptedTransport $t, int $call): string => $t->calls[$call]['headers']['Idempotency-Key'] ?? '';
+$priced = ['model' => 'm', 'amountUsd' => '0.050000000', 'currency' => 'USD'];
+$taken = ['taskId' => 'sr_paid', 'model' => 'm', 'state' => 'queued', 'estimatedCost' => '0.050000000'];
+
+// After acceptance, whatever ends the wait: same class as before, plus the task and the key.
+foreach ([
+    'a poll the key may not make' => [v1Error(403, 'permission_error', 'forbidden', 'operation not available to this API key'), SparkRayPermissionError::class],
+    'a key revoked while waiting' => [v1Error(401, 'authentication_error', 'invalid_api_key', 'invalid API key'), SparkRayAuthenticationError::class],
+    'an unreadable record' => [new HttpResponse(200, [], '[]'), SparkRayError::class],
+    'an unknown state' => [bare(['taskId' => 'sr_paid', 'state' => 'paused']), SparkRayError::class],
+] as $label => [$answer, $class]) {
+    $t = new ScriptedTransport([env($priced), bare($taken, 202), $answer]);
+    $e = raised(static fn () => (new SparkRayClient(transport: $t, sleeper: $noSleep))->run('m', ['prompt' => 'p'], '0.50'));
+    check("$label: run names the task and its key", $e !== null && get_class($e) === $class && $e->taskId() === 'sr_paid'
+        && $e->idempotencyKey() === $sentKey($t, 1) && $sentKey($t, 1) !== '', $e === null ? 'nothing thrown' : get_class($e) . ': ' . $e->getMessage());
+    check("$label: the message and the guidance say not to resubmit",
+        str_contains((string) $e?->getMessage(), 'task sr_paid was created and is billed normally')
+        && str_starts_with((string) $e?->guidance(), 'Task sr_paid was created'), (string) $e?->guidance());
+}
+$t = new ScriptedTransport([env($priced), bare($taken, 202), bare(['taskId' => 'sr_paid', 'state' => 'running'])]);
+$e = raised(static fn () => (new SparkRayClient(transport: $t, sleeper: static fn (float $s) => usleep(300_000)))
+    ->run('m', ['prompt' => 'p'], '0.50', timeoutSeconds: 1.2));
+check('a wait timeout from run carries the key next to its task ID',
+    $e instanceof \SparkRay\SparkRayWaitTimeoutError && $e->taskId === 'sr_paid' && $e->taskId() === 'sr_paid' && $e->idempotencyKey() === $sentKey($t, 1));
+$t = new ScriptedTransport([env($priced), bare($taken, 202), bare(['taskId' => 'sr_paid', 'state' => 'failed', 'errorCode' => 'generation_failed'])]);
+$e = raised(static fn () => (new SparkRayClient(transport: $t, sleeper: $noSleep))->run('m', ['prompt' => 'p'], '0.50', idempotencyKey: 'order-7'));
+check('a failed task from run carries the key, and its message is unchanged', $e instanceof SparkRayTaskFailedError
+    && $e->taskId() === 'sr_paid' && $e->idempotencyKey() === 'order-7' && $e->getMessage() === 'task sr_paid ended failed (generation_failed)', (string) $e?->getMessage());
+
+// The create itself: always the key, and "may exist" only when some attempt got no clear answer. The server
+// names the task before it knows whether it will be accepted, so the ID on a refusal means nothing.
+$down = v1Error(503, 'api_error', 'task_creation_failed', 'this model is temporarily unavailable', ['x-sparkray-task-id' => 'sr_rejected']);
+$slowDown = v1Error(429, 'rate_limit_error', 'rate_limit_exceeded', 'rate limit exceeded', ['retry-after' => '120']);
+$poor = v1Error(402, 'insufficient_quota', 'insufficient_balance', 'Your balance is too low for this request.');
+$reset = new \SparkRay\SparkRayTransportError('connection reset');
+$html = static fn (int $status, array $headers = []): HttpResponse => new HttpResponse($status, $headers, '<html>gateway</html>');
+foreach ([
+    '402' => [[$poor], SparkRayInsufficientBalanceError::class, false, null],
+    '429' => [[$slowDown], SparkRayRateLimitError::class, false, null],
+    'a 403 page' => [[$html(403)], SparkRayPermissionError::class, false, null],
+    '408' => [[v1Error(408, 'api_error', 'timeout', 'timed out')], SparkRayError::class, true, null],
+    '503 to the limit' => [[$down, $down, $down], SparkRayPricingUnavailableError::class, true, null],
+    '503 then 429' => [[$down, $slowDown], SparkRayRateLimitError::class, true, null],
+    'a reset then 402' => [[$reset, $poor], SparkRayInsufficientBalanceError::class, true, null],
+    'a timeout to the limit' => [array_fill(0, 3, new \SparkRay\SparkRayTimeoutError('slow')), \SparkRay\SparkRayTimeoutError::class, true, null],
+    'a 2xx page' => [[$html(200)], SparkRayError::class, true, null],
+    'a 2xx without an ID' => [[bare([], 202)], SparkRayError::class, true, null],
+    'a 2xx page naming the task' => [[$html(202, ['x-sparkray-task-id' => 'sr_9'])], SparkRayError::class, true, 'sr_9'],
+] as $label => [$answers, $class, $unknown, $taskId]) {
+    $t = new ScriptedTransport($answers);
+    $e = raised(static fn () => (new SparkRayClient(transport: $t, sleeper: $noSleep))->createTask('m', ['prompt' => 'p'], expectedCost: '0.050'));
+    $keys = array_unique(array_map(static fn (array $call): string => $call['headers']['Idempotency-Key'] ?? '', $t->calls));
+    check("create, $label: the class is unchanged and the key is reported", $e !== null && get_class($e) === $class
+        && $keys === [$e->idempotencyKey()] && $keys !== [''] && $t->drained(), $e === null ? 'nothing thrown' : get_class($e));
+    check("create, $label: the outcome is " . ($unknown ? 'unknown' : 'clear'),
+        $e?->outcomeUnknown() === $unknown && $e->taskId() === $taskId && $e->expectedCost() === '0.050');
+    $message = (string) $e?->getMessage();
+    check("create, $label: the message fits", match (true) {
+        $taskId !== null => str_contains($message, "task $taskId was created"),
+        $unknown => str_contains($message, 'idempotency key ' . $e?->idempotencyKey()) && str_contains($message, '(expectedCost 0.050)')
+            && !str_contains((string) $e?->guidance(), 'Nothing was created') && !str_contains((string) $e?->guidance(), 'Top up'),
+        default => !str_contains($message, 'created'),
+    }, $message);
+}
+
+// What the message asks for, done: the same request under the reported key and amount is the original task.
+$server = new class implements Transport {
+    /** @var array<string,string> */
+    public array $tasks = [];
+    public int $creates = 0;
+
+    public function send(string $method, string $url, array $headers, $body, float $timeoutSeconds): HttpResponse
+    {
+        if (str_ends_with($url, '/jobs/quote')) {
+            return env(['model' => 'm', 'amountUsd' => '0.050000000']);
+        }
+        $request = $headers['Idempotency-Key'] . $body;
+        $this->tasks[$request] ??= 'sr_' . (count($this->tasks) + 1);
+        if (++$this->creates <= 3) {
+            throw new \SparkRay\SparkRayTimeoutError('the answer came too late');
+        }
+
+        return bare(['taskId' => $this->tasks[$request], 'state' => 'queued'], 202);
+    }
+};
+$client = new SparkRayClient(transport: $server, sleeper: $noSleep);
+$e = raised(static fn () => $client->run('m', ['prompt' => 'p'], '0.50'));
+$again = $client->createTask('m', ['prompt' => 'p'], idempotencyKey: $e?->idempotencyKey(), expectedCost: $e?->expectedCost());
+check('a run that timed out is recovered as the original task, not a second one', $again['taskId'] === 'sr_1' && count($server->tasks) === 1);
+
+$t = new ScriptedTransport([bare(['state' => 'queued'], 202, ['x-sparkray-task-id' => 'sr_9'])]);
+check('the task ID is read from the header when an accepted body lacks it',
+    (new SparkRayClient(transport: $t, sleeper: $noSleep))->createTask('m') === ['state' => 'queued', 'taskId' => 'sr_9']);
+
+$t = new ScriptedTransport(array_fill(0, 3, envError(503, 503, 'temporarily unavailable')));
+$e = raised(static fn () => (new SparkRayClient(transport: $t, sleeper: $noSleep))->retryTask('sr_0'));
+check('a failed retryTask reports its key too', $e?->idempotencyKey() === $sentKey($t, 0) && $e->outcomeUnknown() && $e->expectedCost() === null);
+$t = new ScriptedTransport([envError(200, 40201, 'refused')]);
+$e = raised(static fn () => (new SparkRayClient(transport: $t, sleeper: $noSleep))->retryTask('sr_0', 'k'));
+check('a refusal reported under HTTP 200 is still a clear answer', $e instanceof SparkRayInsufficientBalanceError && !$e->outcomeUnknown());
+[$e] = failure([v1Error(404, 'invalid_request_error', 'not_found', 'task not found')]);
+check('a failure that is not about a create carries no key and no task', $e?->idempotencyKey() === null && $e->taskId() === null && !$e->outcomeUnknown());
+$t = new ScriptedTransport([]);
+try { (new SparkRayClient(transport: $t))->run('m', [], '0.50', idempotencyKey: "a\nb"); check('a malformed key is refused', false); }
+catch (InvalidArgumentException) { check('run refuses a malformed key before the quote', $t->calls === []); }
+
+// Creates get 40 seconds; everything else, and a configured timeout, is as before.
+$near = static fn (float $actual, float $expected): bool => $actual <= $expected && $actual > $expected - 2.0;
+$t = new ScriptedTransport([env($priced), bare($taken, 202), env($taken)]);
+$client = new SparkRayClient(transport: $t, sleeper: $noSleep);
+$client->run('m', [], '0.50', wait: false);
+$client->retryTask('sr_0');
+check('a quote gets 30 seconds, a create and a retry 40', $near($t->calls[0]['timeout'], 30.0) && $near($t->calls[1]['timeout'], 40.0)
+    && $near($t->calls[2]['timeout'], 40.0), implode(' ', array_column($t->calls, 'timeout')));
+$t = new ScriptedTransport([bare($taken, 202)]);
+(new SparkRayClient(transport: $t, requestTimeoutSeconds: SparkRayClient::REQUEST_TIMEOUT_SECONDS))->createTask('m');
+check('a configured request timeout applies to creates, even when it equals the default', $near($t->calls[0]['timeout'], 30.0));
+
+/* -- 402 and 403 ---------------------------------------------------------- */
+echo "402 and 403\n";
+foreach ([
+    [v1Error(402, 'insufficient_quota', 'insufficient_balance', 'Your balance is too low for this request.'), SparkRayInsufficientBalanceError::class],
+    [v1Error(402, 'insufficient_quota', 'spend_cap_exceeded', 'insufficient balance under this cap'), SparkRaySpendCapExceededError::class],
+    [v1Error(402, 'api_error', 'payment_required', 'pay'), SparkRayBillingError::class],
+    [v1Error(403, 'permission_error', 'model_not_allowed', 'not for this key'), SparkRayModelNotAllowedError::class],
+    [v1Error(403, 'permission_error', 'forbidden', 'client IP not allowed for this API key'), SparkRayIpNotAllowedError::class],
+    [v1Error(403, 'permission_error', 'forbidden', "This model isn't available on this account."), \SparkRay\SparkRayModelUnavailableError::class],
+    [envError(403, 40303, 'refused'), \SparkRay\SparkRayModelUnavailableError::class],
+    [envError(403, 40310, 'Please verify your email address before uploading files.'), \SparkRay\SparkRayEmailNotVerifiedError::class],
+    [v1Error(403, 'permission_error', 'forbidden', 'operation not available to this API key'), SparkRayPermissionError::class],
+] as [$answer, $class]) {
+    [$e, $calls] = failure([$answer], pricing: true, capability: 'run_models');
+    $name = substr(strrchr($class, '\\'), 1);
+    check("$name: recognised, sent once", $e !== null && get_class($e) === $class && $calls === 1 && !$e->isRetryable(), $e === null ? 'nothing thrown' : get_class($e));
+    check("$name: a missing permission is named only when that is the cause",
+        str_contains((string) $e?->getMessage(), 'lacks the run_models permission') === ($class === SparkRayPermissionError::class), (string) $e?->getMessage());
+}
+check('both account-level 403s are still permission errors',
+    is_subclass_of(\SparkRay\SparkRayModelUnavailableError::class, SparkRayPermissionError::class)
+    && is_subclass_of(\SparkRay\SparkRayEmailNotVerifiedError::class, SparkRayPermissionError::class));
+[$e] = failure([envError(403, 40310, 'refused')]);
+check('the advice for an unverified email names what it blocks and leaves the key alone',
+    str_contains((string) $e?->guidance(), 'uploads, file imports and creating API keys') && !str_contains((string) $e?->guidance(), 'permission'), (string) $e?->guidance());
+
 echo "\npassed {$passed}, failed {$failed}\n";
 exit($failed === 0 ? 0 : 1);

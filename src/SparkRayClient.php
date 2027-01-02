@@ -374,11 +374,23 @@ enum AssetErrorReason: string
  * `$status` is always the HTTP status and `$requestId` the request ID from the
  * body or the `X-SparkRay-Request-Id` header. Branch on the subclass (see the
  * classes below) or on the codes, never on the message.
+ *
+ * A failure of a paid call also carries what it takes to recover without
+ * paying twice: `taskId()` once a task exists, `idempotencyKey()` from the
+ * moment a create is sent, and `outcomeUnknown()` when the create got no clear
+ * answer.
  */
 class SparkRayError extends \RuntimeException
 {
     /** HTTP statuses a call that is safe to repeat may be retried on. */
     public const RETRYABLE_STATUSES = [429, 500, 502, 503, 504];
+
+    private ?string $acceptedTaskId = null;
+    private ?string $submissionKey = null;
+    private ?string $submittedExpectedCost = null;
+    private bool $unclearOutcome = false;
+    /** What to do next, appended to the message. */
+    private ?string $recovery = null;
 
     public function __construct(
         string $message,
@@ -392,6 +404,111 @@ class SparkRayError extends \RuntimeException
         public readonly ?string $errorCode = null,
     ) {
         parent::__construct($message, $businessCode ?? 0, $previous);
+    }
+
+    /**
+     * The task this failure belongs to, or null when none is known.
+     *
+     * Every failure {@see SparkRayClient::run()} raises after the task was
+     * accepted carries it, as does a create whose success response could not be
+     * read but named the task. The task is billed normally: read it with this
+     * ID, and never resubmit the request.
+     */
+    public function taskId(): ?string
+    {
+        return $this->acceptedTaskId;
+    }
+
+    /**
+     * The `Idempotency-Key` the create was sent under, including one this
+     * client generated, or null when the failure does not concern a create.
+     *
+     * Set by `createTask()`, `retryTask()` and `run()`. Sending the identical
+     * request under this key again never creates a second task.
+     */
+    public function idempotencyKey(): ?string
+    {
+        return $this->submissionKey;
+    }
+
+    /**
+     * Whether the task may exist although the create failed.
+     *
+     * True when at least one attempt ended without a clear answer: a timeout, a
+     * dropped connection, a 408, a 5xx or an unreadable success response. It
+     * stays true when a later attempt was refused, because that refusal says
+     * nothing about the earlier one. Send the identical request again,
+     * `expectedCost()` included, under `idempotencyKey()`: the server answers
+     * with the original task instead of creating a second one.
+     */
+    public function outcomeUnknown(): bool
+    {
+        return $this->unclearOutcome;
+    }
+
+    /**
+     * The `expectedCost` the create was sent with, or null. It is part of the
+     * request a key belongs to, so pass it to {@see SparkRayClient::createTask()}
+     * when you send the request again after {@see SparkRayClient::run()}.
+     */
+    public function expectedCost(): ?string
+    {
+        return $this->submittedExpectedCost;
+    }
+
+    /**
+     * Marks a failure of a create that was sent.
+     *
+     * @internal
+     */
+    public function duringCreate(string $idempotencyKey, ?string $expectedCost, ?string $taskId, bool $outcomeUnknown): static
+    {
+        $this->submissionKey = $idempotencyKey;
+        $this->submittedExpectedCost = $expectedCost;
+        $this->unclearOutcome = $outcomeUnknown;
+        $this->acceptedTaskId = $taskId;
+        if ($taskId !== null) {
+            $this->advise(self::billedTask($taskId));
+        } elseif ($outcomeUnknown) {
+            $this->advise(sprintf(
+                'the task may have been created: send the identical request%s again with idempotency key %s to get '
+                . 'the original task back without paying twice',
+                $expectedCost === null ? '' : ' (expectedCost ' . $expectedCost . ')',
+                $idempotencyKey,
+            ));
+        }
+
+        return $this;
+    }
+
+    /**
+     * Marks a failure raised after the task was accepted.
+     *
+     * @internal
+     */
+    public function afterAcceptance(string $taskId, string $idempotencyKey): static
+    {
+        $this->acceptedTaskId = $taskId;
+        $this->submissionKey = $idempotencyKey;
+        // The wait timeout already says so, and a task that ended has nothing left to wait for.
+        if (!$this instanceof SparkRayWaitTimeoutError && !$this instanceof SparkRayTaskFailedError) {
+            $this->advise(self::billedTask($taskId));
+        }
+
+        return $this;
+    }
+
+    private function advise(string $recovery): void
+    {
+        if ($this->recovery === null) {
+            $this->message .= '; ' . $recovery;
+            $this->recovery = $recovery;
+        }
+    }
+
+    private static function billedTask(string $taskId): string
+    {
+        return 'task ' . $taskId . ' was created and is billed normally: read the result with this ID, do not resubmit';
     }
 
     /**
@@ -422,9 +539,20 @@ class SparkRayError extends \RuntimeException
      *
      * A known `$reason` is more specific than the code it arrives with, so it
      * is answered first; then the business code; then the class, which the
-     * `/v1/*` dialect (no numeric code) is classified into.
+     * `/v1/*` dialect (no numeric code) is classified into. When a create left a
+     * task behind, or may have, that comes before all of them.
      */
     public function guidance(): string
+    {
+        if ($this->recovery === null) {
+            return $this->guidanceByCause();
+        }
+
+        // Advice such as "nothing was created" or "resubmit" does not hold while the task may exist.
+        return ucfirst($this->recovery) . '.' . ($this->acceptedTaskId === null ? '' : ' ' . $this->guidanceByCause());
+    }
+
+    private function guidanceByCause(): string
     {
         $byReason = $this->assetErrorReason();
         if ($byReason !== null) {
@@ -436,6 +564,8 @@ class SparkRayError extends \RuntimeException
             $this instanceof SparkRaySpendCapExceededError => 40202,
             $this instanceof SparkRayModelNotAllowedError => 40301,
             $this instanceof SparkRayIpNotAllowedError => 40302,
+            $this instanceof SparkRayModelUnavailableError => 40303,
+            $this instanceof SparkRayEmailNotVerifiedError => 40310,
             $this instanceof SparkRayPriceChangedError => 40901,
             $this instanceof SparkRayIdempotencyConflictError => 409,
             $this instanceof SparkRayConcurrencyLimitError => 42901,
@@ -456,6 +586,11 @@ class SparkRayError extends \RuntimeException
             40301 => 'This API key is not allowed to call this model. Widen the key\'s model scope.',
             40302 => 'The caller IP is outside this API key\'s allow list. Retrying from the same '
                 . 'address will keep failing.',
+            40303 => 'This model is not available on this account. Use another model; changing the key\'s permissions '
+                . 'does not help.',
+            40310 => 'The account\'s email address is not verified, which blocks uploads, file imports and creating '
+                . 'API keys; running models is not affected. Verify the address, then send the request again with '
+                . 'the same key.',
             409 => 'Conflict. If an idempotency key was reused for a different request, resend the original '
                 . 'request under the original key (that returns the first task) or send the changed request '
                 . 'under a new key.',
@@ -505,7 +640,7 @@ class SparkRayBillingError extends SparkRayError
 {
 }
 
-/** 402, code `40201` or "insufficient balance": top up, then resubmit. */
+/** 402, code `40201` / `insufficient_balance`: top up, then resubmit. */
 final class SparkRayInsufficientBalanceError extends SparkRayBillingError
 {
 }
@@ -516,8 +651,8 @@ final class SparkRaySpendCapExceededError extends SparkRayBillingError
 }
 
 /**
- * 403: the key lacks the capability for this route, or the caller IP is not
- * allowed. Topping up does not help.
+ * 403: the key lacks the capability for this route. The subclasses name the
+ * other causes. Topping up does not help.
  */
 class SparkRayPermissionError extends SparkRayError
 {
@@ -530,6 +665,19 @@ final class SparkRayModelNotAllowedError extends SparkRayPermissionError
 
 /** 403, code `40302`: the caller IP is not in this key's allow list. */
 final class SparkRayIpNotAllowedError extends SparkRayPermissionError
+{
+}
+
+/** 403, code `40303`: the model is not available on this account, whichever key is used. */
+final class SparkRayModelUnavailableError extends SparkRayPermissionError
+{
+}
+
+/**
+ * 403, code `40310`: the account's email address is not verified. Blocks
+ * uploads, file imports and creating API keys; running models is not affected.
+ */
+final class SparkRayEmailNotVerifiedError extends SparkRayPermissionError
 {
 }
 
@@ -649,6 +797,11 @@ class SparkRayTimeoutError extends SparkRayError
     ) {
         parent::__construct($message, previous: $previous);
     }
+
+    public function taskId(): ?string
+    {
+        return $this->taskId ?? parent::taskId();
+    }
 }
 
 /**
@@ -693,6 +846,11 @@ final class SparkRayTaskFailedError extends SparkRayError
             ),
             errorCode: $errorCode,
         );
+    }
+
+    public function taskId(): ?string
+    {
+        return $this->taskId === '' ? parent::taskId() : $this->taskId;
     }
 }
 
@@ -768,6 +926,11 @@ class SparkRayStreamError extends SparkRayError
             errorType: $errorType,
             errorCode: $errorCode,
         );
+    }
+
+    public function taskId(): ?string
+    {
+        return $this->taskId;
     }
 
     public function isRetryable(): bool
@@ -1692,6 +1855,39 @@ final class StreamTransport implements StreamingTransport
 
 /* -- Client ---------------------------------------------------------------- */
 
+/**
+ * What the attempts of one create leave behind for its error to report.
+ *
+ * @internal
+ */
+final class CreateOutcome
+{
+    /** Some attempt may have created the task without telling us. */
+    public bool $unknown = false;
+
+    /** Read from a success whose body could not be used. */
+    public ?string $taskId = null;
+
+    public function unanswered(): void
+    {
+        $this->unknown = true;
+    }
+
+    /** An answer that did not yield an accepted task, by the HTTP status it amounts to. */
+    public function answered(HttpResponse $response, int $status): void
+    {
+        if ($status >= 200 && $status < 300) {
+            $this->unknown = true;
+            // Only on a success: the server names the task before it knows whether it will be
+            // accepted, so a refusal can carry the ID of a task that was never charged.
+            $taskId = trim($response->header('X-SparkRay-Task-Id') ?? '');
+            $this->taskId = $taskId === '' ? null : $taskId;
+        } elseif ($status === 408 || $status >= 500) {
+            $this->unknown = true;
+        }
+    }
+}
+
 final class SparkRayClient
 {
     /**
@@ -1706,6 +1902,14 @@ final class SparkRayClient
 
     /** Per-API-call ceiling. JSON requests have no reason to take longer. */
     public const REQUEST_TIMEOUT_SECONDS = 30.0;
+
+    /**
+     * The ceiling for a create (`createTask()`, `retryTask()` and the one inside
+     * `run()`) when the constructor got no `requestTimeoutSeconds`. The server
+     * can take almost 30 seconds to accept a task, and hanging up early loses
+     * its answer.
+     */
+    public const CREATE_TIMEOUT_SECONDS = 40.0;
 
     /**
      * The direct-to-storage PUT gets its own, much longer ceiling.
@@ -1795,6 +1999,8 @@ final class SparkRayClient
     private readonly string $apiKey;
     private readonly string $baseUrl;
     private readonly Transport $transport;
+    private readonly float $requestTimeoutSeconds;
+    private readonly float $createTimeoutSeconds;
 
     /**
      * The asset library the key reaches: the personal library for a personal
@@ -1819,10 +2025,14 @@ final class SparkRayClient
      *
      * Automatic retries follow one policy: reads, quotes, the content purge and
      * every create or retry (which always carry an `Idempotency-Key`, reused on
-     * each attempt) are retried on network errors, timeouts, 429 and
-     * 500/502/503/504. Other 4xx answers, a 429 for too many active tasks, and
-     * streams are never retried.
+     * each attempt) are retried on network errors, 429 and 500/502/503/504.
+     * Other 4xx answers, a 429 for too many active tasks, and streams are never
+     * retried. All attempts share the call's time budget, so an attempt that
+     * times out having used all of it is not repeated.
      *
+     * @param float|null $requestTimeoutSeconds Time budget of one API call, retries included. Without it,
+     *                                      creates get {@see self::CREATE_TIMEOUT_SECONDS} and every other
+     *                                      call {@see self::REQUEST_TIMEOUT_SECONDS}.
      * @param int   $maxRetries             Automatic retries per call, on top of the first attempt.
      * @param float $retryBaseDelaySeconds  First backoff step; doubles per attempt with jitter.
      * @param float $maxRetryDelaySeconds   Ceiling of the computed backoff.
@@ -1833,7 +2043,7 @@ final class SparkRayClient
         string $apiKeyEnvVar = 'SPARKRAY_API_KEY',
         string $baseUrl = self::API_BASE_URL,
         ?Transport $transport = null,
-        private readonly float $requestTimeoutSeconds = self::REQUEST_TIMEOUT_SECONDS,
+        ?float $requestTimeoutSeconds = null,
         private readonly float $uploadTimeoutSeconds = self::UPLOAD_TIMEOUT_SECONDS,
         private readonly int $maxRetries = 2,
         private readonly float $retryBaseDelaySeconds = 0.5,
@@ -1858,6 +2068,8 @@ final class SparkRayClient
             throw new \InvalidArgumentException(sprintf('%s must not contain line breaks', $apiKeyEnvVar));
         }
         $this->apiKey = $key;
+        $this->requestTimeoutSeconds = $requestTimeoutSeconds ?? self::REQUEST_TIMEOUT_SECONDS;
+        $this->createTimeoutSeconds = $requestTimeoutSeconds ?? self::CREATE_TIMEOUT_SECONDS;
         $this->baseUrl = self::normalizeBaseUrl($baseUrl);
         $this->transport = $transport ?? (extension_loaded('curl') ? new CurlTransport() : new StreamTransport());
         // Every asset library call is safe to repeat: reads, a rename and a delete are idempotent
@@ -2193,6 +2405,11 @@ final class SparkRayClient
      *     {@see SparkRayTaskFailedError} for `failed` / `expired` / `canceled`
      *     and {@see SparkRayWaitTimeoutError} (with `taskId`) on timeout.
      *
+     * Once the task is accepted, every {@see SparkRayError} raised here answers
+     * `taskId()`, a rejected poll included: the task is billed normally, so read
+     * it with that ID and never call `run()` again for the same work. A failure
+     * of the create itself answers `idempotencyKey()` and `outcomeUnknown()`.
+     *
      * There is no way to skip the price check: a price that cannot be verified
      * never turns into a submitted task.
      *
@@ -2210,25 +2427,25 @@ final class SparkRayClient
         bool $wait = true,
         ?float $timeoutSeconds = null,
     ): array {
-        // Refuse a bad ceiling before any call is made.
+        // Refuse a bad ceiling or key before any call is made.
         self::positiveUsd($maxCostUsd, 'maxCostUsd');
+        $key = $this->idempotencyHeader($idempotencyKey);
         $check = self::checkQuote($this->quote($model, $input), $maxCostUsd);
         $created = $this->createTask(
             model: $model,
             input: $input,
-            idempotencyKey: $idempotencyKey,
+            idempotencyKey: $key,
             webhookUrl: $webhookUrl,
             expectedCost: $check->expectedCost,
         );
         if (!$wait) {
             return $created;
         }
-        $taskId = $created['taskId'] ?? null;
-        if (!is_string($taskId) || $taskId === '') {
-            throw new SparkRayError('the create response carried no taskId', status: 202);
+        try {
+            return $this->waitForTerminal($created['taskId'], timeoutSeconds: $timeoutSeconds, raiseOnFailure: true);
+        } catch (SparkRayError $error) {
+            throw $error->afterAcceptance($created['taskId'], $key);
         }
-
-        return $this->waitForTerminal($taskId, timeoutSeconds: $timeoutSeconds, raiseOnFailure: true);
     }
 
     /* -- Tasks -------------------------------------------------------------- */
@@ -2248,7 +2465,8 @@ final class SparkRayClient
      * the original task instead of creating and billing a second one, while
      * the same key with a different request answers 409
      * ({@see SparkRayIdempotencyConflictError}). A changed request always needs
-     * a new key.
+     * a new key. Every {@see SparkRayError} raised here answers
+     * `idempotencyKey()`, generated or not, and `outcomeUnknown()`.
      *
      * Prefer {@see self::run()}, which quotes and checks the price first.
      *
@@ -2283,17 +2501,53 @@ final class SparkRayClient
             $body['webhookUrl'] = $this->requireIdentifier($hook, 'webhookUrl');
         }
 
-        return self::normalizeTask($this->request(
-            'POST',
-            '/v1/tasks',
-            body: $body,
-            headers: ['Idempotency-Key' => $this->idempotencyHeader($idempotencyKey)],
-            // Safe to retry: every attempt carries the same key, so the server returns the
-            // original task rather than creating a second one.
-            retryable: true,
-            pricing: true,
-            capability: 'run_models',
-        ));
+        return $this->submit('/v1/tasks', $body, $idempotencyKey);
+    }
+
+    /**
+     * One paid create. Every failure leaves here carrying its key and what the
+     * attempts say about whether the task exists: a generated key that is not
+     * handed back turns a resend into a second charge.
+     *
+     * @param array<string,mixed> $body
+     *
+     * @return array<string,mixed>
+     */
+    private function submit(string $path, array $body, ?string $idempotencyKey): array
+    {
+        $key = $this->idempotencyHeader($idempotencyKey);
+        $outcome = new CreateOutcome();
+        try {
+            [$data] = $this->sendApiRequest(
+                'POST',
+                $path,
+                body: $body,
+                headers: ['Idempotency-Key' => $key],
+                // Safe to retry: every attempt carries the same key, so the server returns the
+                // original task rather than creating a second one.
+                retryable: true,
+                timeoutSeconds: $this->createTimeoutSeconds,
+                pricing: true,
+                capability: 'run_models',
+                outcome: $outcome,
+            );
+            $created = self::normalizeTask($data);
+            if (!is_string($created['taskId'] ?? null) || $created['taskId'] === '') {
+                if ($outcome->taskId === null) {
+                    throw new SparkRayError('the create response carried no taskId', status: 202);
+                }
+                $created['taskId'] = $this->redact($outcome->taskId);
+            }
+
+            return $created;
+        } catch (SparkRayError $error) {
+            throw $error->duringCreate(
+                $key,
+                $body['expectedCost'] ?? null,
+                $outcome->taskId === null ? null : $this->redact($outcome->taskId),
+                $outcome->unknown,
+            );
+        }
     }
 
     /**
@@ -2561,8 +2815,8 @@ final class SparkRayClient
      * `POST /api/v1/jobs/retry` → `{taskId, sourceTaskId, state,
      * estimatedCost}`. The source task is never modified; price, permissions
      * and balance are evaluated again. As with {@see self::createTask()}, an
-     * `Idempotency-Key` is always sent (generated when omitted) and reused for
-     * this call's own retries. `$expectedCost`, when given, must be a positive
+     * `Idempotency-Key` is always sent (generated when omitted), reused for this
+     * call's own retries and reported by a failure. `$expectedCost`, when given, must be a positive
      * decimal; a higher reservation is refused with
      * {@see SparkRayPriceChangedError}.
      *
@@ -2579,15 +2833,7 @@ final class SparkRayClient
             $body['expectedCost'] = trim($expectedCost);
         }
 
-        return self::normalizeTask($this->request(
-            'POST',
-            self::JOBS . '/jobs/retry',
-            body: $body,
-            headers: ['Idempotency-Key' => $this->idempotencyHeader($idempotencyKey)],
-            retryable: true,
-            pricing: true,
-            capability: 'run_models',
-        ));
+        return $this->submit(self::JOBS . '/jobs/retry', $body, $idempotencyKey);
     }
 
     /**
@@ -3733,6 +3979,7 @@ final class SparkRayClient
     /**
      * @param array<string,mixed>|null $body
      * @param array<string,string>     $headers
+     * @param CreateOutcome|null       $outcome Told what each attempt of a create says about the task.
      *
      * @return array{0: mixed, 1: HttpResponse}
      */
@@ -3745,6 +3992,7 @@ final class SparkRayClient
         ?float $timeoutSeconds = null,
         bool $pricing = false,
         ?string $capability = null,
+        ?CreateOutcome $outcome = null,
     ): array {
         $requestHeaders = [
             'Accept' => 'application/json',
@@ -3804,6 +4052,7 @@ final class SparkRayClient
                     $remaining,
                 );
             } catch (SparkRayTimeoutError $error) {
+                $outcome?->unanswered();
                 // A timeout means the request may have arrived and the outcome is unknown, so the
                 // decision rests solely on $retryable. The type must propagate unchanged -
                 // waitForTerminal relies on it to tell "one polling attempt timed out" from "the
@@ -3815,6 +4064,7 @@ final class SparkRayClient
                 $this->sleep(min($this->retryDelay($attempt, null), max(0.0, $deadline - $this->now())));
                 continue;
             } catch (SparkRayTransportError $error) {
+                $outcome?->unanswered();
                 // No response, so whether the request reached the server is unknown. Only calls
                 // declared retryable are resent - a create only ever under the same key.
                 // Non-retryable transport errors (such as an oversized response ceiling) abort at once.
@@ -3830,14 +4080,20 @@ final class SparkRayClient
             $isObject = is_array($decoded) && str_starts_with(ltrim($response->body), '{');
             $httpOk = $response->status >= 200 && $response->status < 300;
             if ($httpOk && $isObject && !isset($decoded['error'])) {
+                // Noted before the body is used: what follows can still find it unusable.
                 if ($bare) {
+                    $outcome?->answered($response, $response->status);
+
                     return [$decoded, $response];
                 }
                 if (($decoded['code'] ?? null) === 200) {
+                    $outcome?->answered($response, $response->status);
+
                     return [$this->envelopeData($response, $decoded), $response];
                 }
             }
             $error = $this->errorFor($response, $isObject ? $decoded : null, $pricing, $capability);
+            $outcome?->answered($response, $error->status);
 
             $canRetry = $retryable && $attempt < $this->maxRetries && $error->isRetryable();
             if (!$canRetry) {
@@ -3864,9 +4120,11 @@ final class SparkRayClient
      * The typed error for a response that is not a success, in either dialect.
      *
      * Classification, most specific first: the envelope's numeric business
-     * code (`40201`, `40901`, `42901` …); then the stable English messages the
-     * `/v1/tasks` create relies on, since its `code` is only
-     * `task_creation_failed`; then the `/v1` string code; then the HTTP status.
+     * code (`40201`, `40901`, `42901` …); then the `/v1` string codes that name
+     * one cause; then the stable English messages, for the many causes whose
+     * string code is only `forbidden`, `invalid_request` or (from an older
+     * server) `task_creation_failed`; then the other string codes; then the HTTP
+     * status.
      *
      * @param array<string,mixed>|null $decoded The body when it is a JSON object.
      */
@@ -3942,11 +4200,22 @@ final class SparkRayClient
             40202 => SparkRaySpendCapExceededError::class,
             40301 => SparkRayModelNotAllowedError::class,
             40302 => SparkRayIpNotAllowedError::class,
+            40303 => SparkRayModelUnavailableError::class,
+            40310 => SparkRayEmailNotVerifiedError::class,
             40901 => SparkRayPriceChangedError::class,
             42901 => SparkRayConcurrencyLimitError::class,
         ];
         if (is_int($code) && isset($byBusinessCode[$code])) {
             return $byBusinessCode[$code];
+        }
+
+        $byExactCode = [
+            'insufficient_balance' => SparkRayInsufficientBalanceError::class,
+            'spend_cap_exceeded' => SparkRaySpendCapExceededError::class,
+            'model_not_allowed' => SparkRayModelNotAllowedError::class,
+        ];
+        if (is_string($code) && isset($byExactCode[$code])) {
+            return $byExactCode[$code];
         }
 
         $lowered = strtolower($message);
@@ -3955,6 +4224,7 @@ final class SparkRayClient
             [402, 'spend cap exceeded', SparkRaySpendCapExceededError::class],
             [403, 'model not allowed', SparkRayModelNotAllowedError::class],
             [403, 'ip not allowed', SparkRayIpNotAllowedError::class],
+            [403, "isn't available on this account", SparkRayModelUnavailableError::class],
             [409, 'review the updated price', SparkRayPriceChangedError::class],
             [409, 'new idempotency key', SparkRayIdempotencyConflictError::class],
             [429, 'too many active tasks', SparkRayConcurrencyLimitError::class],
@@ -3967,7 +4237,6 @@ final class SparkRayClient
 
         $byStringCode = [
             'invalid_api_key' => SparkRayAuthenticationError::class,
-            'spend_cap_exceeded' => SparkRaySpendCapExceededError::class,
             'rate_limit_exceeded' => SparkRayRateLimitError::class,
             'not_found' => SparkRayNotFoundError::class,
             'model_not_found' => SparkRayNotFoundError::class,

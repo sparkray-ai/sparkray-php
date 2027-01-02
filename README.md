@@ -127,6 +127,31 @@ and the client's own retries reuse it. If you resend after an uncertain outcome,
 key: the same key with the same request returns the original task instead of creating a second one.
 A changed request needs a new key.
 
+When `run()`, `createTask()` or `retryTask()` fails, the error says what is left to recover:
+
+```php
+use SparkRay\SparkRayError;
+
+try {
+    $task = $client->run($model, $input, maxCostUsd: '0.50');
+} catch (SparkRayError $error) {
+    if ($error->taskId() !== null) {
+        // The task exists and is billed normally. Read it with this ID; do not run it again.
+        $task = $client->waitForTerminal($error->taskId(), raiseOnFailure: true);
+    } elseif ($error->outcomeUnknown()) {
+        // It may exist. The identical request under the same key returns it, or creates it once.
+        $accepted = $client->createTask(
+            $model,
+            $input,
+            idempotencyKey: $error->idempotencyKey(),
+            expectedCost: $error->expectedCost(),
+        );
+    } else {
+        throw $error;                                // a clear refusal: nothing was created
+    }
+}
+```
+
 `examples/run-example.php` is this flow as a script; it only quotes unless you pass both `--max-cost`
 and `--pay`.
 
@@ -184,12 +209,15 @@ or the codes, never on the message.
 | `40202` | `SparkRaySpendCapExceededError` | a key or workspace spend cap is reached; raise it or wait for the window |
 | `40301` | `SparkRayModelNotAllowedError` | widen the key's model scope |
 | `40302` | `SparkRayIpNotAllowedError` | call from an allowed address |
+| `40303` | `SparkRayModelUnavailableError` | the model is not available on this account; use another one |
+| `40310` | `SparkRayEmailNotVerifiedError` | verify the account's email address; uploads, imports and new keys need it |
 | `40901` | `SparkRayPriceChangedError` | nothing was created; quote again and decide |
 | `42901` | `SparkRayConcurrencyLimitError` | too many active tasks; wait for a running one to finish |
 
-The same classes are used for the `/v1/*` dialect, where they are recognised from the status and the
-message. By HTTP status: 401 `SparkRayAuthenticationError`, 403 `SparkRayPermissionError` (the key lacks a
-permission for the route, or the caller IP is not allowed — topping up does not help), 404 `SparkRayNotFoundError`, 409
+The same classes are used for the `/v1/*` dialect, where they are recognised from `$errorCode` or, when
+it is not specific enough, the message. By HTTP status: 401 `SparkRayAuthenticationError`, 403
+`SparkRayPermissionError` (the key lacks a permission for the route — topping up does not help; the four
+403 classes above extend it), 404 `SparkRayNotFoundError`, 409
 `SparkRayConflictError` (or `SparkRayIdempotencyConflictError` when a key was reused for a different
 request), 410 `SparkRayGoneError`, 429 `SparkRayRateLimitError`, 5xx `SparkRayServerError` (or
 `SparkRayPricingUnavailableError` when a quote or create answers 503). No HTTP response at all is a
@@ -221,9 +249,14 @@ try {
 from 0.5 seconds, capped at 8 seconds. A `Retry-After` is honoured when present; one longer than 60
 seconds (`maxRetryAfterSeconds`) is not slept through — the error comes back with its
 `$retryAfterSeconds`. Reads, quotes, the content purge, and creates or retries (which always carry an
-idempotency key, reused on every attempt) are retried on network errors, timeouts, 429 and
+idempotency key, reused on every attempt) are retried on network errors, 429 and
 500/502/503/504. 402, 403, 404 and 409 are never retried, nor is a 429 for too many active tasks,
 nor is a stream.
+
+All attempts share one **time budget**: 30 seconds per call, 40 for a create
+(`CREATE_TIMEOUT_SECONDS`), or `requestTimeoutSeconds` for both when you set it. An attempt that uses
+the whole budget is not repeated; the call ends in a `SparkRayTimeoutError`, and for a create
+`outcomeUnknown()` is then true.
 
 ## Webhooks
 
@@ -410,11 +443,13 @@ file, upload it with this package and put the returned `sparkray://f/…` URI in
 - **401** — the key is missing, malformed, revoked or expired. Run `php examples/check-connection.php`.
 - **403 "this key lacks the … permission"** — change the key's permissions in the console; topping up
   does not help.
+- **403 `SparkRayEmailNotVerifiedError`** — uploads, file imports and new keys need a verified email
+  address. Running models is not affected, and the same key works once the address is verified.
 - **404 for a task you just created** — it was created with another key.
 - **409 `SparkRayPriceChangedError`** — quote again. **409 `SparkRayIdempotencyConflictError`** — the
   key was used for a different request; resend the original request, or the new one under a new key.
-- **`SparkRayWaitTimeoutError`** — the task is still running. Call `waitForTerminal()` again with
-  `$error->taskId`.
+- **`SparkRayWaitTimeoutError`**, or any error with a `taskId()` — the task is still running. Call
+  `waitForTerminal()` again with that ID.
 - **Webhook `invalid_signature`** — the body was re-encoded before verification, or the secret is not
   the one that signed it. **`stale_timestamp`** — the server clock is off; sync it.
 - **Behind an egress proxy** — `ext-curl` honours `https_proxy`; the stream-wrapper fallback does not.
